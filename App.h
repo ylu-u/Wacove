@@ -1,0 +1,217 @@
+#pragma once
+
+#include "Animator.h"
+#include "Config.h"
+#include "Layout.h"
+#include "LyricsService.h"
+#include "MediaService.h"
+#include "NotificationService.h"
+#include "NotchWindow.h"
+#include "ReminderService.h"
+#include "Renderer.h"
+#include "SystemHudService.h"
+#include "TrayIcon.h"
+#include "WeatherService.h"
+#include "ZOrderGuard.h"
+#include "ui/LyricsRenderer.h"
+#include "ui/Pages.h"
+
+#include <windows.h>
+
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+namespace yland {
+
+struct LaunchOptions {
+    std::optional<NotchState> forcedState;
+    int initialPage = 0;
+    bool mockMedia = false;
+    bool mockMono = false;
+    int stressSeconds = 0;
+    bool verbose = false;
+};
+
+class App {
+public:
+    App() = default;
+    ~App();
+
+    App(const App&) = delete;
+    App& operator=(const App&) = delete;
+
+    bool Initialize(HINSTANCE hInst, const LaunchOptions& opts);
+    void Shutdown();
+
+    bool NeedsFrame() const;
+    void Frame();
+    bool RestartRequested() const { return m_restartRequested; }
+
+private:
+    void TransitionTo(NotchState nextState);
+    void SwitchPage(int page);
+    void RefreshMediaState();
+    void RefreshLyricsState();
+    void RefreshWeatherState();
+    void RefreshHudState();
+    void RefreshNotificationState();
+    void RefreshAudioDevices();
+    void RefreshBatteryDevices();
+    void UpdateTransientMode();
+    void SyncAmbientGlow();
+    void DismissHud();
+    void DismissNotification();
+    void ApplyHudSliderAtX(float dipX);
+    void SyncHudTrackHeight(bool snap);
+    float MeasureNotifBannerWidth(const NotificationItem& item) const;
+    void EnsureNotifIconBitmap();
+    void RequestLyricsIfNeeded();
+    void UpdateLyricsTimeline(float dt, bool snapScroll, bool trackChanged);
+    float MeasureCollapsedWidthForText(const std::wstring& text) const;
+    void ApplyTypographyChange();
+    void BeginFontScaleEdit();
+    void EndFontScaleEdit(bool commit);
+    void CloseAudioPicker(bool snap);
+    void SyncRemindersCache();
+    void BeginReminderEdit();
+    void EndReminderEdit(bool commit);
+    void CloseReminderInfo(bool snap = false);
+    void FlashSettingsScrollbar();
+    void EnsureCoverBitmap();
+    void UpdateDynamicTimers();
+    void ScheduleMinuteClockTimer();
+    void UpdateGuardRect();
+    void ApplyFullscreenState(bool fullscreen);
+
+    HitId HitTest(float dipX, float dipY, int* outPayload = nullptr) const;
+    void OnMouseMove(float dipX, float dipY);
+    void OnMouseLeave();
+    void OnLButtonDown(float dipX, float dipY);
+    void OnLButtonUp(float dipX, float dipY);
+    void OnCancelMode();
+    void OnRButtonUp(POINT screenPt);
+    void OnMouseWheel(int delta, bool isHorizontal, float dipX, float dipY);
+    void OnChar(wchar_t ch);
+    void OnKeyDown(UINT vk);
+    void OnImeComposition(const std::wstring& comp);
+    void OnPasteText(const std::wstring& text);
+    void OnOutsideClick();
+    void OnTimer(UINT_PTR timerId);
+    void OnDisplayChanged(uint32_t pxW, uint32_t pxH, float dpi, HMONITOR mon, const RECT& monRect);
+    void OnTaskbarCreated();
+    void OnStressTick();
+
+    bool HasCollapsedActivity() const;
+
+    LaunchOptions m_opts;
+    AppConfig m_config;
+    LayoutMetrics m_metrics;
+
+    NotchWindow m_window;
+    Renderer m_renderer;
+    ZOrderGuard m_zorder;
+    TrayIcon m_tray;
+    MediaService m_mediaService;
+    LyricsService m_lyricsService;
+    WeatherService m_weatherService;
+    SystemHudService m_hudService;
+    NotificationService m_notifService;
+    ReminderService m_reminderService;
+    Animator m_animator;
+    LyricsRenderer m_lyricsRenderer;
+
+    NotchState m_state = NotchState::Collapsed;
+    int m_activePage = 0;
+    bool m_autoStart = false;
+    float m_settingsScrollTarget = 0.0f;
+    bool m_editingFontScale = false;
+    bool m_fontScaleSelectAll = false;
+    bool m_caretVisible = true;
+    std::wstring m_fontScaleEditBuf;
+    RECT m_currentShapeScreenRect{};
+    bool m_dirty = true;
+    bool m_isMouseInside = false;
+
+    MediaSnapshot m_media;
+    LyricsSnapshot m_lyrics;
+    WeatherSnapshot m_weather;
+    HudSnapshot m_hud;
+    NotificationItem m_activeNotif;
+    TransientMode m_transient = TransientMode::None;
+    bool m_hudActive = false;
+    bool m_hudDragging = false;
+    D2D1_RECT_F m_hudSliderTrackRect{};
+    bool m_notifActive = false;
+    int m_notifBurstCount = 1;
+    bool m_notifBodyOverflows = false;
+    uint64_t m_notifHoverStartMs = 0;
+    bool m_notifMarqueeTimerActive = false;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_notifIconBitmap;
+    uint64_t m_uploadedNotifSeq = 0;
+    uint64_t m_uploadedNotifDeviceGen = 0;
+    std::wstring m_lastRequestedTrackKey;
+    int64_t m_lastRequestedDurationMs = 0;
+    int m_activeLyricIndex = -1;
+    std::wstring m_collapsedPrevText;
+    std::wstring m_collapsedCurrText;
+    float m_baseActivityWidth = 210.0f;
+    float m_maxActivityWidth = 320.0f;
+    bool m_snapNextLyricScroll = true;
+
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_coverBitmap;
+    uint64_t m_uploadedCoverVersion = 0;
+    uint64_t m_uploadedDeviceGen = 0;
+
+    std::vector<HitTarget> m_hitTargets;
+    HitId m_hoveredHit = HitId::None;
+    HitId m_pressedHit = HitId::None;
+    int m_hoveredHitPayload = -1;
+    int m_pressedHitPayload = -1;
+
+    std::vector<AudioOutputDevice> m_audioDevices;
+    std::vector<BatteryDeviceInfo> m_batteryDevices;
+    bool m_audioPickerOpen = false;
+    float m_audioPickerScrollTarget = 0.0f;
+
+    std::vector<ReminderItem> m_activeReminders;
+    std::vector<ReminderItem> m_scheduledReminders;
+    int m_activeReminderCount = 0;
+    float m_remindersScrollTarget = 0.0f;
+    bool m_editingReminder = false;
+    std::wstring m_reminderEditBuf;
+    std::wstring m_reminderImeComp;
+    D2D1_POINT_2F m_reminderCaretDip{};
+    bool m_reminderCommitTimerActive = false;
+    uint64_t m_infoReminderId = 0;
+    uint64_t m_lastInfoReminderId = 0;
+
+    bool m_initialMediaSynced = false;
+    uint64_t m_bootTickMs = 0;
+    bool m_armPlayShowcase = false;
+    uint64_t m_armPlayShowcaseUntilMs = 0;
+    bool m_autoShowcaseExpanded = false;
+
+    int m_wheelAccum = 0;
+    uint64_t m_lastPageSwitchMs = 0;
+
+    int64_t m_qpcFreq = 1;
+    int64_t m_lastFrameQpc = 0;
+
+    bool m_progressTimerActive = false;
+    bool m_activityTimerActive = false;
+    bool m_trimTimerActive = false;
+    bool m_wasAnimating = false;
+    bool m_windowHiddenForFullscreen = false;
+
+    bool m_hasPendingPlayToggle = false;
+    bool m_expectedIsPlaying = false;
+    uint64_t m_pendingPlayUntilMs = 0;
+    uint64_t m_lastUserPlayClickMs = 0;
+
+    uint64_t m_stressEndTickMs = 0;
+    int m_stressStep = 0;
+    bool m_restartRequested = false;
+};
+
+} // namespace yland
