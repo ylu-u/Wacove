@@ -1,6 +1,10 @@
 [README.md](https://github.com/user-attachments/files/36613377/README.md)
 # Wacove (v1.1.2)
 
+<p align="center">
+  <img src="./main/icon.png" width="96" height="96" alt="Wacove Logo" />
+</p>
+<h1 align="center">Wacove</h1>
 Windows 11 原生复刻 macOS 灵动刘海桌面交互应用，基于 **C++20 + Win32 + Direct2D 1.1（软件光栅）+ 分层窗口（`UpdateLayeredWindow`）+ DirectWrite + C++/WinRT** 构建，以**极致稳定、超低内存占用、零空闲 CPU、苹果 G2 连续圆角与 SwiftUI 物理弹簧美学**为核心设计标准。
 
 ## 核心特性
