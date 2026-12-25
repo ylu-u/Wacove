@@ -1,0 +1,9 @@
+#pragma once
+
+#define WACOVE_VER_MAJOR 1
+#define WACOVE_VER_MINOR 2
+#define WACOVE_VER_PATCH 0
+#define WACOVE_VER_BUILD 0
+
+#define WACOVE_VERSION_STR  "1.2.0"
+#define WACOVE_VERSION_WSTR L"1.2.0"
