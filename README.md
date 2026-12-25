@@ -1,60 +1,143 @@
-# Wacove (v1.2.0)
+<p align="center">
+  <img src="res/icon.png" width="128" height="128" alt="Wacove" />
+</p>
 
-Windows 11 原生复刻 macOS 灵动刘海桌面交互应用，基于 **C++20 + Win32 + Direct2D 1.1（软件光栅）+ 分层窗口（`UpdateLayeredWindow`）+ DirectWrite + C++/WinRT** 构建，以**极致稳定、超低内存占用、零空闲 CPU、苹果 G2 连续圆角与 SwiftUI 物理弹簧美学**为核心设计标准。
+<h1 align="center">Wacove</h1>
 
-## 核心特性
+<p align="center">
+  <b>轻量极简的 Windows 灵动刘海</b><br/>
+  把 macOS / iPhone 的灵动岛体验带到你的 Windows 桌面
+</p>
 
-- **1:1 Apple 工业设计美学**：
-  - 底部外凸、顶部内凹耳朵及最大化贴边液滴统一采用苹果 `CALayerCornerCurve.continuous` **G2 曲率连续曲线**，全状态无缝融合；
-  - SwiftUI 二阶物理弹簧（`1/240s` 子步）、拉弓防误触唤醒、全屏自动液态融出避让；
-  - 专辑封面全色域智能取色（支持纯黑/黑白单色封面补全）流光氛围底光。
-- **音乐播放与实时卡拉 OK 歌词**：
-  - 通过 Windows GSMTC 接入网易云音乐、QQ音乐、Spotify 及系统播放器，支持黑白名单筛选与 AirPlay 音频输出切换；
-  - 酷狗 / 网易云 / QQ 多源在线歌词（零本地磁盘缓存），展开态对标 Apple Music 扩散晕染模糊与中央锁定滚动，收起态随歌词长度灵动伸缩。
-- **系统通知 & 音量/亮度 iOS 灵动同步**：
-  - 原生 Windows WPN 通知数据库只读监听 + 微信/QQ 窗口闪烁兜底，纯内存高清应用图标提取、连续消息聚合（`×2/×3`）、淡出后内存零残留；
-  - Core Audio 音量与 WMI 亮度实时同步，1:1 SF Symbols 静音图标、支持点击静音、拖拽滑条与滚轮调节。
-- **四页灵动空间 + 独立 macOS 设置窗口**：
-  - 第 1 页：媒体控制与卡拉 OK 歌词 / 无播放态 2×2 设备电量环；
-  - 第 2 页：时钟 + 实时天气 + 5 日预报 + 嵌入式 iOS 月历 + 联动日程（含农历与节假日）；
-  - 第 3 页：iOS 提醒事项；
-  - 第 4 页：**文件抽屉（中转站）**（统一方向 3D 斜叠分组、弹性悬停弹出、跨完整性级别接收资源管理器/浏览器/微信拖入的文件、图片与选区文本）+ **叠放剪贴板**（实时内存同步、原地浮起/落地固定物理与大头针动画、2/3 露字叠放）；
-  - 托盘右键打开独立 macOS 风格圆角设置窗口（通用 / 媒体 / 外观 / 天气 / 日程 / 抽屉 / 关于，支持浅色/深色/跟随系统、苹方字体下载安装与液态胶囊开关）。
-- **极致轻量化与 Kernel Band 2 最高置顶**：
-  - 静态 CRT（`/MT`）零外部 DLL 依赖；
-  - 主进程 `Wacove.exe` 运行于 Windows **Kernel Band 2（`uiAccess=true` / `ZBID_UIACCESS`）**，从内核层永久位于 `MyFinderApp` 与普通置顶窗口之上；伴随进程 `WacoveDropHelper.exe` 运行于 `Medium IL (0x2000)`，无感打通跨完整性 OLE 拖放接收（平时 `SW_HIDE` 零占用）。
+<p align="center">
+  <a href="https://github.com/ylu-u/Wacove/releases/latest"><img src="https://img.shields.io/github/v/release/ylu-u/Wacove?style=flat-square&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=black" alt="最新版本" /></a>
+  <a href="https://github.com/ylu-u/Wacove/releases"><img src="https://img.shields.io/github/downloads/ylu-u/Wacove/total?style=flat-square&label=%E4%B8%8B%E8%BD%BD&color=black" alt="下载量" /></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-black?style=flat-square&logo=windows" alt="Windows 10 | 11 x64" />
+  <img src="https://img.shields.io/badge/%E5%AE%89%E8%A3%85%E4%BD%93%E7%A7%AF-~3%20MB-black?style=flat-square" alt="安装包约 3 MB" />
+</p>
 
-## 日常开发与一键热更新（本机）
+<p align="center">
+  <a href="https://github.com/ylu-u/Wacove/releases/latest"><b>⬇ 下载最新版</b></a>
+</p>
 
-源码保留在仓库目录即可，平时修改代码后双击根目录 [install-band2.bat](file:///a:/yland/install-band2.bat) 或运行：
+---
 
-```powershell
-powershell -ExecutionPolicy Bypass -File tools\enable-uiaccess.ps1
-```
+## ✨ 它能做什么
 
-自动完成：增量编译（Band 2 + `WacoveDropHelper`）→ SHA256 签名 → 停止旧进程 → 覆盖 `C:\Program Files\Wacove\` → 拉起新版，个人配置完整保留。
+Wacove 常驻在屏幕顶部正中，平时只是一枚安静的黑色小刘海；鼠标移上去会轻轻弹起，点击即可展开成一块「灵动空间」。音乐、歌词、通知、音量、天气、日程、待办和临时文件，都能在这里一眼看到、随手处理。
 
-仅做开发版编译（Band 1，不覆盖系统目录）：
+### 🎵 音乐与逐字歌词
 
-```powershell
-powershell -ExecutionPolicy Bypass -File build.ps1 -Clean
-```
+- 自动识别 **网易云音乐、QQ 音乐、Spotify** 以及系统自带播放器，播放 / 暂停 / 切歌 / 拖动进度一应俱全
+- 酷狗 / 网易云 / QQ 多源在线歌词，**卡拉 OK 逐字高亮**，展开后是 Apple Music 风格的模糊滚动歌词，收起时歌词在刘海里随长度灵动伸缩
+- 根据专辑封面自动取色，刘海下方泛起柔和的氛围光
+- 一键切换音频输出设备（耳机 / 音箱 / 蓝牙），可设置播放器黑白名单，只显示你想看的播放器
 
-## 一键构建独立安装包（Inno Setup 6 / 7）
+### 🔔 通知、音量与亮度
 
-双击 [build-installer.bat](file:///a:/yland/build-installer.bat) 或运行：
+- 微信、QQ 等应用的新消息会从刘海里「冒」出来，连续消息自动合并为 `×2 / ×3`
+- 调节音量或屏幕亮度时，刘海变身 iOS 风格的指示条：可拖动、可滚轮微调，点一下图标即可静音
 
-```powershell
-powershell -ExecutionPolicy Bypass -File tools\build-installer.ps1
-```
+### 🗓 时钟、天气与日程
 
-自动编译 `Wacove.exe` 与 `WacoveDropHelper.exe`、签名并仅导出公钥 `.cer`、打包 `dist\Wacove-Setup-<版本>.exe` 并签名。
+- 大号时钟 + 实时天气 + 未来 5 日预报（默认按 IP 自动定位，也可手动指定城市）
+- 内嵌月历，显示 **农历与法定节假日**，并与日程联动
 
-## 数据路径与调试参数
+### ✅ 提醒事项
 
-- 配置文件：`%APPDATA%\Wacove\config.ini`
+- iOS 风格待办清单，支持「今天 / 明天 / 后天」快捷设期
+
+### 📂 文件抽屉 & 叠放剪贴板 <sup>1.2.0 新增</sup>
+
+- 把文件、图片或选中的文字从 **资源管理器、浏览器、微信** 拖到刘海上，就能暂存在抽屉里，需要时再拖出来用 —— 跨窗口搬运文件不再来回切换
+- 剪贴板内容实时叠放展示，常用内容可以「钉住」长期保留
+
+### ⚙️ 独立设置窗口 <sup>1.2.0 新增</sup>
+
+- 在任务栏托盘图标上右键即可打开 macOS 风格的设置窗口：通用 / 媒体 / 外观 / 天气 / 日程 / 抽屉 / 关于
+- 支持浅色 / 深色 / 跟随系统，可一键下载安装苹方字体，自由调整字重与字号
+
+### 🪶 轻巧、安静、不打扰
+
+- 单文件原生程序，无需安装任何运行库；空闲时 CPU 占用为 **0%**，内存仅十几 MB
+- 进入全屏游戏或视频时自动隐藏，退出后自动回来
+- 运行在系统最高置顶层，不会被其它置顶窗口遮挡，也不会抢走你的输入焦点
+- 兼容 MyFinder 等顶部栏工具，自动对齐高度
+
+---
+
+## 📥 安装
+
+1. 前往 [Releases](https://github.com/ylu-u/Wacove/releases/latest) 下载 `Wacove-Setup-<版本号>.exe`
+2. 双击运行，按向导完成安装（可勾选「创建桌面快捷方式」与「开机自动启动」）
+3. 安装完成后 Wacove 会自动启动，屏幕顶部正中出现刘海即表示运行成功
+
+> [!NOTE]
+> 为了让刘海始终显示在最上层，安装程序会固定安装到 `C:\Program Files\Wacove`，并在本机信任 Wacove 自带的签名证书。这是 Windows 对「系统最高置顶层」程序的硬性要求，因此安装时需要管理员权限。
+
+**升级**：直接运行新版安装包覆盖安装即可，所有设置、提醒事项和抽屉文件都会保留。
+
+**卸载**：在「设置 → 应用 → 已安装的应用」中找到 Wacove 卸载，卸载时可选择是否同时清除个人数据。
+
+---
+
+## 🖱 使用方法
+
+| 操作 | 效果 |
+|---|---|
+| 鼠标移到刘海上 | 刘海轻微弹起（悬停片刻可自动展开，可在设置中关闭） |
+| 单击刘海 | 展开灵动空间 |
+| 横向滚轮 / `Shift` + 滚轮 / 在底部圆点处滚动 | 在四个页面之间切换 |
+| 鼠标移开 | 自动收起 |
+| 拖动文件 / 图片 / 文字到刘海 | 存入文件抽屉 |
+| 右键通知或音量 / 亮度条 | 立即关闭 |
+| 窗口最大化时 | 刘海自动收成贴边小液滴，鼠标移到屏幕顶部正中或点击即可唤醒 |
+| 托盘图标右键 | 打开设置、开机自启、退出 |
+
+四个页面依次为：**音乐与歌词** → **时钟 · 天气 · 日程** → **提醒事项** → **文件抽屉与剪贴板**。
+
+---
+
+## ❓ 常见问题
+
+<details>
+<summary><b>下载或运行安装包时，Windows 提示「已保护你的电脑」怎么办？</b></summary>
+
+Wacove 是个人开发的开源软件，没有购买商业代码签名证书，所以 SmartScreen 会弹出提示。点击 **更多信息 → 仍要运行** 即可。
+</details>
+
+<details>
+<summary><b>刘海没有显示歌词 / 没有识别到播放器？</b></summary>
+
+请确认播放器已开启 Windows 系统媒体控制（按键盘音量键时能看到系统媒体浮窗即可）。部分冷门歌曲可能暂无在线歌词。另外检查一下「设置 → 媒体」中是否把该播放器加入了黑名单。
+</details>
+
+<details>
+<summary><b>天气显示的城市不对？</b></summary>
+
+默认按网络 IP 自动定位，使用代理或 VPN 时可能不准，可在「设置 → 天气」中手动指定城市。
+</details>
+
+<details>
+<summary><b>我的数据存放在哪里？</b></summary>
+
+所有数据都只保存在本机，不会上传：
+
+- 设置：`%APPDATA%\Wacove\config.ini`
 - 提醒事项：`%APPDATA%\Wacove\reminders.json`
-- 文件抽屉：`%APPDATA%\Wacove\Drawer`（可在设置 → 抽屉中自定义）
-- 剪贴板固定：`%APPDATA%\Wacove\ClipboardPins`（可在设置 → 抽屉中自定义；实时剪贴板仅存内存）
-- 运行日志：`%LOCALAPPDATA%\Wacove\wacove.log`（超过 1 MB 自动轮转）
-- 常用参数：`--mock-media`、`--mock-mono`、`--state collapsed|hover|expanded`、`--page 0..3`、`--stress <秒>`、`--verbose`
+- 文件抽屉：`%APPDATA%\Wacove\Drawer`（可在设置中更改）
+- 钉住的剪贴板：`%APPDATA%\Wacove\ClipboardPins`（可在设置中更改；未钉住的剪贴板内容只存在内存中）
+- 运行日志：`%LOCALAPPDATA%\Wacove\wacove.log`
+</details>
+
+<details>
+<summary><b>遇到问题怎么反馈？</b></summary>
+
+欢迎在 [Issues](https://github.com/ylu-u/Wacove/issues) 中提交，附上系统版本和 `%LOCALAPPDATA%\Wacove\wacove.log` 日志文件能帮助更快定位问题。
+</details>
+
+---
+
+<p align="center">
+  如果你喜欢 Wacove，欢迎点一个 ⭐ Star 支持一下！
+</p>
