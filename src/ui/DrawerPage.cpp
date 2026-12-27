@@ -23,6 +23,8 @@ constexpr float kClipTextStride = 15.8f;  // exposes upper ~2/3-3/4 of clipText 
 constexpr float kClipImageStride = 21.5f;
 constexpr float kClipBoxInsetX = 3.5f;
 constexpr float kClipBoxRadius = 6.4f;
+constexpr float kClipGroupLabelH = 14.0f;
+constexpr float kClipGroupGap = 5.0f;
 constexpr float kBaseObliqueTilt = -8.5f; // unified 3D tilt across all stacked drawer cards
 constexpr float kBaseObliqueSkew = -6.0f;
 
@@ -64,7 +66,7 @@ uint64_t NowUtcFileTimeTicks() {
 }
 
 std::wstring FormatClipHeaderTime(uint64_t ticks, bool isLive, bool isPinned) {
-    const wchar_t* prefix = isLive ? (isPinned ? L"当前已固定" : L"当前") : L"已固定";
+    const wchar_t* prefix = isLive ? (isPinned ? L"当前已固定" : L"当前") : (isPinned ? L"已固定" : L"历史");
     if (ticks == 0) return prefix;
 
     const uint64_t nowTicks = NowUtcFileTimeTicks();
@@ -90,42 +92,99 @@ std::wstring FormatClipHeaderTime(uint64_t ticks, bool isLive, bool isPinned) {
     return buf;
 }
 
+enum class ClipSection : int {
+    Pinned = 0,
+    JustNow = 1,
+    Today = 2,
+    Yesterday = 3,
+    Earlier = 4
+};
+
+const wchar_t* ClipSectionLabel(ClipSection s) {
+    switch (s) {
+    case ClipSection::Pinned:    return L"已固定";
+    case ClipSection::JustNow:   return L"刚刚";
+    case ClipSection::Today:     return L"今天";
+    case ClipSection::Yesterday: return L"昨天";
+    case ClipSection::Earlier:
+    default:                     return L"更早";
+    }
+}
+
+ClipSection TimeGroupToClipSection(DrawerTimeGroup g) {
+    switch (g) {
+    case DrawerTimeGroup::JustNow:   return ClipSection::JustNow;
+    case DrawerTimeGroup::Today:     return ClipSection::Today;
+    case DrawerTimeGroup::Yesterday: return ClipSection::Yesterday;
+    case DrawerTimeGroup::Earlier:
+    default:                         return ClipSection::Earlier;
+    }
+}
+
 struct DisplayClipItem {
     const ClipboardEntry* entry = nullptr;
     bool isLive = false;
     bool isPinned = false;
     int pinnedIdx = -1;
+    int historyIdx = -1;
+    uint64_t displayTicks = 0;
+    ClipSection section = ClipSection::JustNow;
 };
+
+bool MatchesClipContent(const ClipboardEntry& a, const ClipboardEntry& b) {
+    if (a.kind == ClipContentKind::None || a.kind != b.kind) return false;
+    if (a.contentKey == 0 || a.contentKey != b.contentKey) return false;
+    return (a.kind != ClipContentKind::Text) || (a.text == b.text);
+}
 
 std::vector<DisplayClipItem> BuildDisplayClipOrder(const DrawerSnapshot& drawer) {
     std::vector<DisplayClipItem> out;
-    out.reserve(drawer.pinnedClips.size() + 1u);
+    out.reserve(drawer.historyClips.size() + drawer.pinnedClips.size());
 
-    if (drawer.liveClip.kind != ClipContentKind::None && !drawer.liveIsAlreadyPinned) {
-        out.push_back(DisplayClipItem{ &drawer.liveClip, true, false, -1 });
-        for (size_t i = 0; i < drawer.pinnedClips.size(); ++i) {
-            out.push_back(DisplayClipItem{ &drawer.pinnedClips[i], false, true, static_cast<int>(i) });
-        }
-    } else if (drawer.liveClip.kind != ClipContentKind::None && drawer.liveIsAlreadyPinned) {
-        int matched = -1;
-        for (size_t i = 0; i < drawer.pinnedClips.size(); ++i) {
-            if (drawer.pinnedClips[i].id == drawer.liveMatchedPinnedId) {
-                matched = static_cast<int>(i);
+    SYSTEMTIME stNow{};
+    GetLocalTime(&stNow);
+
+    // 1. Pinned items always stay on top under the "已固定" section
+    for (size_t pi = 0; pi < drawer.pinnedClips.size(); ++pi) {
+        const auto& p = drawer.pinnedClips[pi];
+        const bool isLive = (!drawer.historyClips.empty() && MatchesClipContent(drawer.historyClips[0], p));
+        const uint64_t ticks = isLive ? drawer.historyClips[0].writeTimeTicks : p.writeTimeTicks;
+        out.push_back(DisplayClipItem{
+            &p, isLive, true, static_cast<int>(pi), isLive ? 0 : -1,
+            ticks, ClipSection::Pinned
+        });
+    }
+
+    // 2. Unpinned history items below, grouped strictly by day/time (刚刚 / 今天 / 昨天 / 更早)
+    for (size_t hi = 0; hi < drawer.historyClips.size(); ++hi) {
+        const auto& h = drawer.historyClips[hi];
+        if (h.kind == ClipContentKind::None) continue;
+
+        bool alreadyPinned = false;
+        for (const auto& p : drawer.pinnedClips) {
+            if (MatchesClipContent(h, p)) {
+                alreadyPinned = true;
                 break;
             }
         }
-        if (matched >= 0) {
-            out.push_back(DisplayClipItem{ &drawer.pinnedClips[static_cast<size_t>(matched)], true, true, matched });
-        }
-        for (size_t i = 0; i < drawer.pinnedClips.size(); ++i) {
-            if (static_cast<int>(i) == matched) continue;
-            out.push_back(DisplayClipItem{ &drawer.pinnedClips[i], false, true, static_cast<int>(i) });
-        }
-    } else {
-        for (size_t i = 0; i < drawer.pinnedClips.size(); ++i) {
-            out.push_back(DisplayClipItem{ &drawer.pinnedClips[i], false, true, static_cast<int>(i) });
-        }
+        if (alreadyPinned) continue;
+
+        const DrawerTimeGroup tg = DrawerService::ClassifyTimeGroup(h.writeTimeTicks, stNow);
+        out.push_back(DisplayClipItem{
+            &h, (hi == 0), false, -1, static_cast<int>(hi),
+            h.writeTimeTicks, TimeGroupToClipSection(tg)
+        });
     }
+
+    std::stable_sort(out.begin(), out.end(), [](const DisplayClipItem& a, const DisplayClipItem& b) {
+        if (a.section != b.section) {
+            return static_cast<int>(a.section) < static_cast<int>(b.section);
+        }
+        if (a.isLive != b.isLive) {
+            return a.isLive;
+        }
+        return a.displayTicks > b.displayTicks;
+    });
     return out;
 }
 
@@ -498,18 +557,21 @@ float ComputeClipboardMaxScrollY(
 ) {
     const auto items = BuildDisplayClipOrder(drawer);
     if (items.empty()) return 0.0f;
-    float totalH = 4.5f;
+    float totalH = 2.0f;
     for (size_t i = 0; i < items.size(); ++i) {
+        const bool isNewGroup = (i == 0 || items[i].section != items[i - 1].section);
+        if (isNewGroup) {
+            if (i > 0) totalH += kClipGroupGap;
+            totalH += kClipGroupLabelH + 1.5f;
+        }
         const bool isImg = (items[i].entry->kind == ClipContentKind::Image);
         const float rowH = isImg ? kClipImageH : kClipTextH;
         const float stride = isImg ? kClipImageStride : kClipTextStride;
-        if (i + 1 < items.size()) {
-            totalH += stride;
-            if (i == 0 && !items[0].isPinned) {
-                totalH += (rowH - stride) + 4.0f;
-            }
-        } else {
+        const bool groupEndsHere = (i + 1 >= items.size() || items[i + 1].section != items[i].section);
+        if (groupEndsHere) {
             totalH += rowH;
+        } else {
+            totalH += stride;
         }
     }
     return std::max(0.0f, totalH + 6.0f - std::max(1.0f, listViewportH));
@@ -659,7 +721,8 @@ void DrawDrawerPage(
             if (sFmt) {
                 sFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                 sFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                dc->DrawTextW(L"支持浏览器 / 微信拖拽 · 自动按时间分组", 19, sFmt,
+                static constexpr const wchar_t* kDrawerSub = L"支持浏览器 / 微信拖拽 · 自动按时间分组";
+                dc->DrawTextW(kDrawerSub, static_cast<UINT32>(wcslen(kDrawerSub)), sFmt,
                               D2D1::RectF(shelfRc.left + 8.0f, cy + 22.0f, shelfRc.right - 8.0f, cy + 38.0f),
                               renderer.Brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.44f)).Get());
             }
@@ -864,23 +927,22 @@ void DrawDrawerPage(
     }
 
     // -------------------------------------------------------------------------
-    // RIGHT: Unified In-Place Floating/Grounded Clipboard Stack (2/3 text peek)
+    // RIGHT: Unified Clipboard Stack (left Clear pill + day/time groups below)
     // -------------------------------------------------------------------------
     {
         const auto displayClips = BuildDisplayClipOrder(drawer);
-        const bool hasLive = (drawer.liveClip.kind != ClipContentKind::None);
-        const size_t pinCount = drawer.pinnedClips.size();
         const float boxLeft = clipRect.left + kClipBoxInsetX;
         const float boxRight = clipRect.right - kClipBoxInsetX;
 
-        // Find hovered card for outside header timestamp/status preview
+        // Find hovered card for subtle clock/status readout on right side of header
         int hoveredDisplayIdx = -1;
         for (size_t i = 0; i < displayClips.size(); ++i) {
             const auto& dcItem = displayClips[i];
             const bool isCardHit = dcItem.isPinned
                 ? ((state.hoveredHit == HitId::ClipboardPinnedCard || state.hoveredHit == HitId::ClipboardPinnedUnpin) &&
                    state.hoveredHitPayload == dcItem.pinnedIdx)
-                : (state.hoveredHit == HitId::ClipboardLiveCard || state.hoveredHit == HitId::ClipboardLivePin);
+                : ((state.hoveredHit == HitId::ClipboardLiveCard || state.hoveredHit == HitId::ClipboardLivePin) &&
+                   state.hoveredHitPayload == dcItem.historyIdx);
             if (isCardHit) {
                 hoveredDisplayIdx = static_cast<int>(i);
                 break;
@@ -892,44 +954,63 @@ void DrawDrawerPage(
             hdrFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             hdrFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             dc->DrawTextW(L"剪贴板", 3, hdrFmt,
-                          D2D1::RectF(boxLeft, clipRect.top - 1.0f, boxLeft + 50.0f, clipRect.top + kHeaderH - 2.0f),
+                          D2D1::RectF(boxLeft, clipRect.top - 1.0f, boxLeft + 40.0f, clipRect.top + kHeaderH - 2.0f),
                           renderer.Brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f)).Get());
         }
 
-        // Outside metadata header (status, count, and hovered card timestamp)
-        auto* tagFmt = renderer.GetWidgetTextFormat(fonts.textFamily, DWRITE_FONT_WEIGHT_MEDIUM, 8.7f);
-        if (tagFmt) {
-            tagFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-            tagFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            std::wstring statusStr;
-            if (!state.clipboardSyncEnabled && displayClips.empty()) {
-                statusStr = L"已停用";
-            } else if (hoveredDisplayIdx >= 0) {
-                const auto& hItem = displayClips[static_cast<size_t>(hoveredDisplayIdx)];
-                statusStr = FormatClipHeaderTime(hItem.entry->writeTimeTicks, hItem.isLive, hItem.isPinned);
-            } else if (hasLive && !drawer.liveIsAlreadyPinned && pinCount > 0) {
-                wchar_t buf[32]{};
-                _snwprintf_s(buf, _TRUNCATE, L"当前 · 固定 %zu", pinCount);
-                statusStr = buf;
-            } else if (hasLive && drawer.liveIsAlreadyPinned && pinCount > 1) {
-                wchar_t buf[32]{};
-                _snwprintf_s(buf, _TRUNCATE, L"当前已固定 · 共 %zu", pinCount);
-                statusStr = buf;
-            } else if (hasLive && drawer.liveIsAlreadyPinned) {
-                statusStr = L"当前已固定";
-            } else if (hasLive) {
-                statusStr = L"当前";
-            } else if (pinCount > 0) {
-                wchar_t buf[32]{};
-                _snwprintf_s(buf, _TRUNCATE, L"已固定 %zu", pinCount);
-                statusStr = buf;
-            } else {
-                statusStr = state.clipboardSyncEnabled ? L"实时同步" : L"已停用";
+        // Left-side [清空 / 确认清空] pill matching File Drawer's exact UI (only clears unpinned history)
+        bool hasUnpinnedHistory = false;
+        for (const auto& d : displayClips) {
+            if (!d.isPinned) { hasUnpinnedHistory = true; break; }
+        }
+        float statusLeft = boxLeft + 44.0f;
+        if (hasUnpinnedHistory) {
+            const wchar_t* clrLabel = state.clipConfirmClearArmed ? L"确认清空" : L"清空";
+            const float clrW = state.clipConfirmClearArmed ? 52.0f : 36.0f;
+            const D2D1_RECT_F clrRc = D2D1::RectF(boxLeft + 41.0f, clipRect.top + 0.5f,
+                                                  boxLeft + 41.0f + clrW, clipRect.top + 17.5f);
+            const bool hovClr = (state.hoveredHit == HitId::ClipboardClearAll);
+            const D2D1_COLOR_F clrBg = state.clipConfirmClearArmed
+                ? D2D1::ColorF(1.0f, 0.27f, 0.23f, hovClr ? 0.92f : 0.80f)
+                : D2D1::ColorF(1.0f, 1.0f, 1.0f, hovClr ? 0.18f : 0.10f);
+            dc->FillRoundedRectangle(D2D1::RoundedRect(clrRc, 8.5f, 8.5f), renderer.Brush(clrBg).Get());
+            auto* pillFmt = renderer.GetWidgetTextFormat(fonts.textFamily, DWRITE_FONT_WEIGHT_MEDIUM, 9.5f);
+            if (pillFmt) {
+                pillFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                pillFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                dc->DrawTextW(clrLabel, static_cast<UINT32>(wcslen(clrLabel)), pillFmt, clrRc,
+                              renderer.Brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, state.clipConfirmClearArmed ? 0.98f : 0.82f)).Get());
             }
-            dc->DrawTextW(statusStr.c_str(), static_cast<UINT32>(statusStr.size()), tagFmt,
-                          D2D1::RectF(boxLeft + 44.0f, clipRect.top - 1.0f, boxRight, clipRect.top + kHeaderH - 2.0f),
-                          renderer.Brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, (hoveredDisplayIdx >= 0) ? 0.72f : (state.clipboardSyncEnabled ? 0.48f : 0.30f))).Get(),
-                          D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            outHits.push_back(HitTarget{ HitId::ClipboardClearAll, clrRc, false, 0 });
+            statusLeft = clrRc.right + 4.0f;
+        }
+
+        // Right-aligned compact count / hover timestamp (hidden when armed so 确认清空 never collides)
+        if (!state.clipConfirmClearArmed) {
+            auto* tagFmt = renderer.GetWidgetTextFormat(fonts.textFamily, DWRITE_FONT_WEIGHT_MEDIUM, 8.7f);
+            if (tagFmt) {
+                tagFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                tagFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                std::wstring statusStr;
+                if (!state.clipboardSyncEnabled && displayClips.empty()) {
+                    statusStr = L"已停用";
+                } else if (hoveredDisplayIdx >= 0) {
+                    const auto& hItem = displayClips[static_cast<size_t>(hoveredDisplayIdx)];
+                    statusStr = FormatClipHeaderTime(hItem.displayTicks, hItem.isLive, hItem.isPinned);
+                } else if (!displayClips.empty()) {
+                    wchar_t buf[24]{};
+                    _snwprintf_s(buf, _TRUNCATE, L"%zu 项", displayClips.size());
+                    statusStr = buf;
+                } else {
+                    statusStr = state.clipboardSyncEnabled ? L"实时同步" : L"已停用";
+                }
+                if (boxRight > statusLeft + 18.0f) {
+                    dc->DrawTextW(statusStr.c_str(), static_cast<UINT32>(statusStr.size()), tagFmt,
+                                  D2D1::RectF(statusLeft, clipRect.top - 1.0f, boxRight, clipRect.top + kHeaderH - 2.0f),
+                                  renderer.Brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, (hoveredDisplayIdx >= 0) ? 0.72f : (state.clipboardSyncEnabled ? 0.48f : 0.30f))).Get(),
+                                  D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
+            }
         }
 
         const float listTop = clipRect.top + kHeaderH + 1.0f;
@@ -960,10 +1041,24 @@ void DrawDrawerPage(
             std::vector<float> rowHeights(n, kClipTextH);
             std::vector<float> strides(n, kClipTextStride);
             std::vector<float> baseTops(n, 0.0f);
+            std::vector<bool> startsNewGroup(n, false);
+            std::vector<float> groupLabelBaseTops(n, 0.0f);
 
-            float yCursor = listTop + 4.5f - scrollY;
+            float yCursor = listTop + 2.0f - scrollY;
             for (size_t i = 0; i < n; ++i) {
                 const auto& item = displayClips[i];
+                const bool isNewGroup = (i == 0 || item.section != displayClips[i - 1].section);
+                startsNewGroup[i] = isNewGroup;
+                if (isNewGroup) {
+                    if (i > 0) yCursor += kClipGroupGap;
+                    groupLabelBaseTops[i] = yCursor;
+                    yCursor += kClipGroupLabelH + 1.5f;
+                }
+                baseTops[i] = yCursor;
+                const float contentY = yCursor + scrollY - listTop;
+                if (state.onClipCardLayout && item.entry->contentKey != 0) {
+                    state.onClipCardLayout(item.entry->contentKey, contentY);
+                }
                 if (state.getClipCardAnim) {
                     anims[i] = state.getClipCardAnim(item.entry->contentKey, item.isPinned);
                 } else {
@@ -975,25 +1070,30 @@ void DrawDrawerPage(
                 const bool isImg = (item.entry->kind == ClipContentKind::Image);
                 rowHeights[i] = isImg ? kClipImageH : kClipTextH;
                 strides[i] = isImg ? kClipImageStride : kClipTextStride;
-                baseTops[i] = yCursor;
-                yCursor += strides[i];
-                if (i == 0 && n > 1) {
-                    const float clampedPin0 = std::clamp(anims[0].rawPinMix, 0.0f, 1.0f);
-                    yCursor += (1.0f - clampedPin0) * ((rowHeights[0] - strides[0]) + 4.0f);
+                const bool groupEndsHere = (i + 1 >= n || displayClips[i + 1].section != item.section);
+                if (groupEndsHere) {
+                    yCursor += rowHeights[i];
+                } else {
+                    yCursor += strides[i];
                 }
             }
 
-            // Downward-only accordion parting so upper cards never push into the header
+            // Downward-only accordion parting so upper cards never push into headers above them
+            std::vector<float> drawShifts(n, 0.0f);
             std::vector<float> drawTops(n, 0.0f);
             for (size_t i = 0; i < n; ++i) {
                 float shiftY = 0.0f;
                 for (size_t q = 0; q < i; ++q) {
                     const float qHv = std::clamp(anims[q].hoverMix, 0.0f, 1.08f);
                     if (qHv <= 0.002f) continue;
-                    shiftY += ((rowHeights[q] - strides[q]) + 4.0f) * qHv;
+                    const bool qGroupEnds = (q + 1 >= n || displayClips[q + 1].section != displayClips[q].section);
+                    if (!qGroupEnds) {
+                        shiftY += ((rowHeights[q] - strides[q]) + 4.0f) * qHv;
+                    }
                 }
+                drawShifts[i] = shiftY;
                 const float clampedSettleY = std::clamp(anims[i].settleY, -2.2f, 2.5f);
-                drawTops[i] = baseTops[i] + shiftY + clampedSettleY;
+                drawTops[i] = baseTops[i] + shiftY + clampedSettleY + anims[i].offsetY;
             }
 
             const float topFade = std::clamp(scrollY / 9.0f, 0.0f, 1.0f);
@@ -1022,10 +1122,12 @@ void DrawDrawerPage(
                 const float floatAmt = 1.0f - pinMix;
                 const float hv = std::clamp(an.hoverMix, 0.0f, 1.08f);
                 const float hvClamped = std::clamp(hv, 0.0f, 1.0f);
+                const float lift = std::clamp(an.floatLift, 0.0f, 1.18f);
+                const float liftClamped = std::clamp(lift, 0.0f, 1.0f);
                 const float rowH = rowHeights[i];
 
-                const float liftScale = 1.0f + 0.007f * floatAmt + 0.015f * hv;
-                const float liftY = -0.75f * hv;
+                const float liftScale = 1.0f + 0.007f * floatAmt + 0.015f * hv + 0.068f * lift;
+                const float liftY = -0.75f * hv - 2.0f * liftClamped;
                 const float cx = (boxLeft + boxRight) * 0.5f;
                 const float cy0 = drawTops[i] + rowH * 0.5f;
                 const float cy = cy0 + liftY;
@@ -1037,9 +1139,9 @@ void DrawDrawerPage(
 
                 const HitId cardHit = item.isPinned ? HitId::ClipboardPinnedCard : HitId::ClipboardLiveCard;
                 const HitId pinHit = item.isPinned ? HitId::ClipboardPinnedUnpin : HitId::ClipboardLivePin;
-                const int payloadIdx = item.isPinned ? item.pinnedIdx : 0;
-                const bool hovCard = (state.hoveredHit == cardHit) && (!item.isPinned || state.hoveredHitPayload == payloadIdx);
-                const bool hovPin  = (state.hoveredHit == pinHit)  && (!item.isPinned || state.hoveredHitPayload == payloadIdx);
+                const int payloadIdx = item.isPinned ? item.pinnedIdx : item.historyIdx;
+                const bool hovCard = (state.hoveredHit == cardHit) && (state.hoveredHitPayload == payloadIdx);
+                const bool hovPin  = (state.hoveredHit == pinHit)  && (state.hoveredHitPayload == payloadIdx);
                 const bool showCopied = (entry.id != 0 && state.copiedClipFeedbackId == entry.id);
 
                 D2D1_MATRIX_3X2_F prevTf{};
@@ -1051,10 +1153,10 @@ void DrawDrawerPage(
                     );
                 }
 
-                // Compact soft elevation shadow well inside the horizontal inset
-                const float shY = 0.5f + 1.3f * floatAmt + 1.1f * hv;
-                const float shSp = 0.35f + 0.75f * floatAmt + 0.75f * hv;
-                const float shAlpha = 0.20f + 0.14f * floatAmt + 0.14f * hvClamped;
+                // Compact soft elevation shadow (deepens noticeably while flying up into Pinned section)
+                const float shY = 0.5f + 1.3f * floatAmt + 1.1f * hv + 5.5f * liftClamped;
+                const float shSp = 0.35f + 0.75f * floatAmt + 0.75f * hv + 3.2f * liftClamped;
+                const float shAlpha = 0.20f + 0.14f * floatAmt + 0.14f * hvClamped + 0.26f * liftClamped;
                 dc->FillRoundedRectangle(
                     D2D1::RoundedRect(D2D1::RectF(rowRc.left - shSp * 0.35f, rowRc.top + shY,
                                                   rowRc.right + shSp * 0.35f, rowRc.bottom + shY + shSp * 0.25f),
@@ -1065,12 +1167,17 @@ void DrawDrawerPage(
                 // Authentic iOS dark-mode text box: opaque dark base + restrained neutral surface tint + crisp hairline
                 dc->FillRoundedRectangle(D2D1::RoundedRect(rowRc, kClipBoxRadius, kClipBoxRadius),
                                          renderer.Brush(D2D1::ColorF(0.086f, 0.086f, 0.096f, 0.985f)).Get());
-                const float fillAlpha = 0.055f + 0.040f * floatAmt + 0.042f * hvClamped + (hovCard ? 0.018f : 0.0f);
+                const float fillAlpha = 0.055f + 0.040f * floatAmt + 0.042f * hvClamped + 0.055f * liftClamped + (hovCard ? 0.018f : 0.0f);
                 dc->FillRoundedRectangle(D2D1::RoundedRect(rowRc, kClipBoxRadius, kClipBoxRadius),
                                          renderer.Brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, fillAlpha)).Get());
-                const float rimAlpha = 0.095f + 0.055f * floatAmt + 0.085f * hvClamped;
+                const float rimAlpha = 0.095f + 0.055f * floatAmt + 0.085f * hvClamped + 0.16f * liftClamped;
+                const D2D1_COLOR_F rimCol = (liftClamped > 0.05f)
+                    ? D2D1::ColorF(0.32f * liftClamped + (1.0f - liftClamped),
+                                   0.66f * liftClamped + (1.0f - liftClamped),
+                                   1.0f, rimAlpha)
+                    : D2D1::ColorF(1.0f, 1.0f, 1.0f, rimAlpha);
                 dc->DrawRoundedRectangle(D2D1::RoundedRect(rowRc, kClipBoxRadius, kClipBoxRadius),
-                                         renderer.Brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, rimAlpha)).Get(), 0.75f);
+                                         renderer.Brush(rimCol).Get(), 0.75f + 0.35f * liftClamped);
 
                 const float pinBtnSz = 16.5f;
                 const D2D1_RECT_F pinRc = D2D1::RectF(
@@ -1124,7 +1231,7 @@ void DrawDrawerPage(
                     }
                     auto* lblFmt = fonts.clipText ? fonts.clipText.Get() : renderer.GetWidgetTextFormat(fonts.textFamily, DWRITE_FONT_WEIGHT_MEDIUM, 11.4f);
                     if (lblFmt) {
-                        const wchar_t* imgLbl = item.isPinned ? L"图片" : L"剪贴板图片";
+                        const wchar_t* imgLbl = item.isPinned ? L"图片" : (item.isLive ? L"剪贴板图片" : L"历史图片");
                         dc->DrawTextW(imgLbl, static_cast<UINT32>(wcslen(imgLbl)), lblFmt,
                                       D2D1::RectF(tRc.right + 6.0f, rowRc.top, pinRc.left - 2.0f, rowRc.bottom),
                                       renderer.Brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.90f)).Get(),
@@ -1179,9 +1286,34 @@ void DrawDrawerPage(
                 }
             };
 
-            // Single invariant back-to-front pass (no Z-order pass swap, zero mid-animation interpenetration)
+            // Pass 1: section headers + resting cards back-to-front; Pass 2: flying pinned card(s) strictly on top
+            auto* clipGrpFmt = renderer.GetWidgetTextFormat(fonts.textFamily, DWRITE_FONT_WEIGHT_SEMI_BOLD, 8.8f);
+            if (clipGrpFmt) {
+                clipGrpFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                clipGrpFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
             for (size_t i = 0; i < n; ++i) {
-                renderClipBox(i);
+                if (startsNewGroup[i] && clipGrpFmt) {
+                    const float lblY = groupLabelBaseTops[i] + drawShifts[i];
+                    if (lblY + kClipGroupLabelH >= listTop - 4.0f && lblY <= listBot + 4.0f) {
+                        const wchar_t* lbl = ClipSectionLabel(displayClips[i].section);
+                        const bool isPinnedHdr = (displayClips[i].section == ClipSection::Pinned);
+                        dc->DrawTextW(lbl, static_cast<UINT32>(wcslen(lbl)), clipGrpFmt,
+                                      D2D1::RectF(boxLeft + 2.0f, lblY, boxRight - 2.0f, lblY + kClipGroupLabelH),
+                                      renderer.Brush(isPinnedHdr
+                                          ? D2D1::ColorF(0.36f, 0.70f, 1.0f, 0.78f)
+                                          : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.50f)).Get(),
+                                      D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                }
+                if (anims[i].floatLift <= 0.02f) {
+                    renderClipBox(i);
+                }
+            }
+            for (size_t i = 0; i < n; ++i) {
+                if (anims[i].floatLift > 0.02f) {
+                    renderClipBox(i);
+                }
             }
 
             if (pushedMaskLayer) {

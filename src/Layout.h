@@ -8,23 +8,33 @@
 namespace yland {
 
 struct LayoutMetrics {
+    static constexpr float kPagePadX = 18.0f;
+    static constexpr float kPagePadTop = 28.0f;    // compact top-left 4-icon page switcher row
+    static constexpr float kPagePadBottom = 10.0f; // clean bottom breathing room (no bottom dots)
+
     float collapsedWidth = 156.0f;
     float activityWidth = 210.0f;
     float barHeight = 32.0f;
     float expandedWidth = 480.0f;
     float clockExpandedWidth = 604.0f;
+    float remindersExpandedWidth = 498.0f;
     float drawerExpandedWidth = 524.0f;
     float maxDrawerExpandedWidth = 696.0f;
-    float expandedHeight = 148.0f;
+    float expandedHeight = 160.0f;
+
+    float PageContentHeight() const {
+        return std::max(100.0f, expandedHeight - kPagePadTop - kPagePadBottom);
+    }
 
     float ExpandedWidthForPage(int page) const {
         if (page == 1) return std::max(expandedWidth, clockExpandedWidth);
+        if (page == 2) return std::max(expandedWidth, remindersExpandedWidth);
         if (page == 3) return std::clamp(drawerExpandedWidth, expandedWidth, maxDrawerExpandedWidth);
         return expandedWidth;
     }
 
     float MaxExpandedWidth() const {
-        return std::max({ expandedWidth, clockExpandedWidth, maxDrawerExpandedWidth });
+        return std::max({ expandedWidth, clockExpandedWidth, remindersExpandedWidth, maxDrawerExpandedWidth });
     }
 
     float CanvasDipWidth() const {

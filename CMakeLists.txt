@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 cmake_policy(SET CMP0091 NEW)
 
-project(Wacove VERSION 1.2.0 LANGUAGES CXX)
+project(Wacove VERSION 1.2.2 LANGUAGES CXX)
 
 option(WACOVE_UIACCESS "Enable uiAccess=true in application manifest" OFF)
 
@@ -32,6 +32,7 @@ set(YLAND_SOURCES
     src/MediaService.cpp
     src/NotificationService.cpp
     src/ReminderService.cpp
+    src/TimerService.cpp
     src/NotchShape.cpp
     src/NotchWindow.cpp
     src/Renderer.cpp
@@ -39,7 +40,7 @@ set(YLAND_SOURCES
     src/TrayIcon.cpp
     src/WeatherService.cpp
     src/ZOrderGuard.cpp
-    src/ui/PageIndicator.cpp
+    src/ui/PageTabs.cpp
     src/ui/LyricsRenderer.cpp
     src/ui/MediaPage.cpp
     src/ui/ClockPage.cpp

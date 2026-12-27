@@ -65,6 +65,11 @@ public:
     void NotifyDynamicDataChanged(bool isHigherBand, int activeReminders, int scheduledReminders, int completedHistory = 0);
     void NotifyDrawerCountsChanged(int drawerFiles, int pinnedClips);
     void NotifyMediaSourcesChanged(std::vector<MediaSourceItem> sources);
+    void NotifyConfigChangedExternally() {
+        if (!m_hwnd) return;
+        SyncSwitchesFromConfig(false);
+        m_dirty = true;
+    }
 
 private:
     enum class Category : int {
@@ -100,6 +105,7 @@ private:
         SwitchCalendarSchedule,
         SwitchDrawerAutoOpen,
         SwitchClipboardSync,
+        SwitchIdleClock,
         SegHoverDelay,
         SegCollapseDelay,
         SegMaxHideMode,
@@ -115,6 +121,11 @@ private:
         BtnCancelPingFangDownload,
         BtnInstallPingFang,
         BtnOpenPingFangGithub,
+        BtnInstallBetterNcm,
+        BtnCancelBetterNcmDownload,
+        BtnLaunchBetterNcm,
+        BtnOpenBetterNcmGithub,
+        BtnOpenInfLinkGithub,
         MediaSourceToggle,
         BtnUnblockAllMedia,
         CityEditBox,
@@ -135,7 +146,6 @@ private:
         ModalConfirmDelete,
         BtnOpenConfigDir,
         BtnOpenAppDir,
-        BtnOpenConfigFile,
         BtnOpenLogDir
     };
 
@@ -175,6 +185,10 @@ private:
     void StartPingFangDownloadFlow();
     void CancelPingFangDownload();
     bool InstallDownloadedPingFang();
+    void RefreshBetterNcmStatus();
+    void StartBetterNcmDownloadFlow();
+    void CancelBetterNcmDownload();
+    bool LaunchBetterNcmInstaller();
 
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> CreateSquircleGeometry(const D2D1_RECT_F& rect, float radius) const;
     void FillSquircle(const D2D1_RECT_F& rect, float radius, D2D1_COLOR_F color);
@@ -238,6 +252,8 @@ private:
     bool m_trackingMouse = false;
     bool m_dirty = false;
     bool m_hasPingFangInstalled = false;
+    bool m_hasBetterNcmDir = false;
+    bool m_hasInfLinkPlugin = false;
 
     // Destructive secondary confirmation sheet (reminders / drawer / pinned clips)
     ConfirmModalKind m_confirmModal = ConfirmModalKind::None;
@@ -260,9 +276,9 @@ private:
     float m_scrollbarAlpha = 0.0f;
     uint64_t m_lastScrollTickMs = 0;
 
-    // 9 liquid-stretch horizontal pill switches
-    std::array<Spring, 9> m_switchPos{};
-    std::array<Spring, 9> m_switchPress{};
+    // 10 liquid-stretch horizontal pill switches
+    std::array<Spring, 10> m_switchPos{};
+    std::array<Spring, 10> m_switchPress{};
     int m_dragSwitchSlot = -1;
     HitKind m_dragSwitchKind = HitKind::None;
     D2D1_RECT_F m_dragSwitchTrack{};

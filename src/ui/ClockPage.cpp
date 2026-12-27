@@ -2030,9 +2030,9 @@ void DrawClockPage(
     };
 
     ID2D1StrokeStyle* roundCap = renderer.RoundStrokeStyle();
-    const float boxH = std::min(126.0f, std::max(102.0f, totalH + 6.0f));
+    const float boxH = std::min(126.0f, std::max(102.0f, totalH));
     const float boxW = 126.0f;
-    const float boxTop = midY - boxH * 0.5f - 0.5f;
+    const float boxTop = midY - boxH * 0.5f;
     const float divTop = snapPx(midY - 45.0f);
     const float divBot = snapPx(midY + 45.0f);
     const D2D1_COLOR_F divColor = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f);

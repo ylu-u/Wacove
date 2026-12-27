@@ -19,17 +19,19 @@ enum class NotchState {
 enum class TransientMode {
     None = 0,
     Hud,
-    Notification
+    Notification,
+    TimerFinished
 };
 
 class Animator {
 public:
-    void Init(const LayoutMetrics& metrics, NotchState state, bool hasActivity, int pageIndex) {
+    void Init(const LayoutMetrics& metrics, NotchState state, bool hasActivity, int pageIndex, bool showIdleClock = true) {
         m_state = state;
         m_hasActivity = hasActivity;
+        m_showIdleClock = showIdleClock;
         m_activePage = pageIndex;
         m_transient = TransientMode::None;
-        const auto target = ComputeTargetShape(metrics, state, hasActivity, m_transient, m_notifWidth, m_activePage);
+        const auto target = ComputeTargetShape(metrics, state, hasActivity, m_timerInIdle, m_transient, m_notifWidth, m_activePage);
         m_shapeW.epsilon = 0.016f;
         m_shapeH.epsilon = 0.016f;
         m_bottomR.epsilon = 0.012f;
@@ -44,14 +46,28 @@ public:
         m_earR.Snap(target.earRadius);
         m_contentAlpha.epsilon = 0.002f;
         m_activityAlpha.epsilon = 0.002f;
+        m_idleClockAlpha.epsilon = 0.002f;
         m_hudAlpha.epsilon = 0.002f;
         m_notifAlpha.epsilon = 0.002f;
+        m_timerAlertAlpha.epsilon = 0.002f;
+        m_timerOrbMix.epsilon = 0.001f;
+        m_timerOrbHover.epsilon = 0.002f;
         m_pageOffset.epsilon = 0.0012f;
         m_pageOffset.tailCushion = 0.45f;
         m_contentAlpha.Snap(state == NotchState::Expanded ? 1.0f : 0.0f);
         m_activityAlpha.Snap((state != NotchState::Expanded && hasActivity) ? 1.0f : 0.0f);
+        m_idleClockAlpha.Snap((state != NotchState::Expanded && !hasActivity && (m_showIdleClock || m_timerInIdle)) ? 1.0f : 0.0f);
         m_hudAlpha.Snap(0.0f);
         m_notifAlpha.Snap(0.0f);
+        m_timerAlertAlpha.Snap(0.0f);
+        m_timerOrbMix.Snap(0.0f);
+        m_timerOrbHover.Snap(0.0f);
+        for (auto& ws : m_timerWheelPos) {
+            ws.epsilon = 0.002f;
+        }
+        m_timerWheelPos[0].Snap(0.0f);
+        m_timerWheelPos[1].Snap(10.0f);
+        m_timerWheelPos[2].Snap(0.0f);
         m_hudValue.epsilon = 0.001f;
         m_hudValue.Snap(0.5f);
         m_hudMute.epsilon = 0.002f;
@@ -169,6 +185,63 @@ public:
         }
         m_transient = mode;
         ApplyShapeAndOverlayTargets(metrics);
+    }
+
+    void SetShowIdleClock(bool show) {
+        if (m_showIdleClock == show) {
+            return;
+        }
+        m_showIdleClock = show;
+        const bool visible = (m_state != NotchState::Expanded &&
+                              m_transient == TransientMode::None &&
+                              !m_hasActivity &&
+                              (m_showIdleClock || m_timerInIdle));
+        m_idleClockAlpha.SetTarget(visible ? 1.0f : 0.0f, visible ? 0.22f : 0.14f, 1.0f);
+    }
+
+    void SetTimerCollapsedFlags(const LayoutMetrics& metrics, bool activeInIdle, bool showOrb) {
+        const bool idleWChanged = (m_timerInIdle != activeInIdle);
+        m_timerInIdle = activeInIdle;
+        m_timerOrbMix.SetTarget(showOrb ? 1.0f : 0.0f, showOrb ? 0.36f : 0.27f, showOrb ? 0.72f : 0.88f);
+        if (idleWChanged && m_state != NotchState::Expanded && m_transient == TransientMode::None) {
+            ApplyShapeAndOverlayTargets(metrics);
+        } else if (m_state != NotchState::Expanded && m_transient == TransientMode::None) {
+            const bool visible = (!m_hasActivity && (m_showIdleClock || m_timerInIdle));
+            m_idleClockAlpha.SetTarget(visible ? 1.0f : 0.0f, visible ? 0.22f : 0.14f, 1.0f);
+        }
+    }
+
+    void SetTimerOrbHovered(bool hovered) {
+        if (m_timerOrbHovered == hovered) {
+            return;
+        }
+        m_timerOrbHovered = hovered;
+        m_timerOrbHover.SetTarget(hovered ? 1.0f : 0.0f, 0.22f, 0.74f);
+    }
+
+    void SetTimerWheelTarget(int col, float target, bool snap, bool tracking = false) {
+        if (col < 0 || col >= 3) return;
+        if (snap) {
+            m_timerWheelPos[col].Snap(target);
+        } else if (tracking) {
+            m_timerWheelPos[col].TrackTarget(target, 0.08f, 0.96f);
+        } else {
+            m_timerWheelPos[col].SetTarget(target, 0.28f, 0.84f);
+        }
+    }
+
+    void ShiftTimerWheelValue(int col, float delta) {
+        if (col < 0 || col >= 3) return;
+        m_timerWheelPos[col].value += delta;
+        m_timerWheelPos[col].target += delta;
+    }
+
+    float TimerWheelPos(int col) const {
+        return (col >= 0 && col < 3) ? m_timerWheelPos[col].value : 0.0f;
+    }
+
+    float TimerWheelTarget(int col) const {
+        return (col >= 0 && col < 3) ? m_timerWheelPos[col].target : 0.0f;
     }
 
     void SetHudValue(float value, bool snap) {
@@ -544,8 +617,15 @@ public:
         }
         m_contentAlpha.Step(dt);
         m_activityAlpha.Step(dt);
+        m_idleClockAlpha.Step(dt);
         m_hudAlpha.Step(dt);
         m_notifAlpha.Step(dt);
+        m_timerAlertAlpha.Step(dt);
+        m_timerOrbMix.Step(dt);
+        m_timerOrbHover.Step(dt);
+        for (auto& ws : m_timerWheelPos) {
+            ws.Step(dt);
+        }
         m_hudValue.Step(dt);
         m_hudMute.Step(dt);
         m_hudIconShake.Step(dt);
@@ -598,8 +678,15 @@ public:
         }
         m_contentAlpha.Snap(m_contentAlpha.target);
         m_activityAlpha.Snap(m_activityAlpha.target);
+        m_idleClockAlpha.Snap(m_idleClockAlpha.target);
         m_hudAlpha.Snap(m_hudAlpha.target);
         m_notifAlpha.Snap(m_notifAlpha.target);
+        m_timerAlertAlpha.Snap(m_timerAlertAlpha.target);
+        m_timerOrbMix.Snap(m_timerOrbMix.target);
+        m_timerOrbHover.Snap(m_timerOrbHover.target);
+        for (auto& ws : m_timerWheelPos) {
+            ws.Snap(ws.target);
+        }
         m_hudValue.Snap(m_hudValue.target);
         m_hudMute.Snap(m_hudMute.target);
         m_hudIconShake.Snap(m_hudIconShake.target);
@@ -647,7 +734,11 @@ public:
         if (!m_shapeW.IsSettled() || !m_shapeH.IsSettled() ||
             !m_bottomR.IsSettled() || !m_earR.IsSettled() ||
             !m_contentAlpha.IsSettled() || !m_activityAlpha.IsSettled() ||
+            !m_idleClockAlpha.IsSettled() ||
             !m_hudAlpha.IsSettled() || !m_notifAlpha.IsSettled() ||
+            !m_timerAlertAlpha.IsSettled() || !m_timerOrbMix.IsSettled() ||
+            !m_timerOrbHover.IsSettled() ||
+            !m_timerWheelPos[0].IsSettled() || !m_timerWheelPos[1].IsSettled() || !m_timerWheelPos[2].IsSettled() ||
             !m_hudValue.IsSettled() || !m_hudMute.IsSettled() ||
             !m_hudIconShake.IsSettled() || !m_hudIconScale.IsSettled() ||
             !m_hudTrackH.IsSettled() || !m_hudEdgeBounce.IsSettled() ||
@@ -709,8 +800,12 @@ public:
 
     float ContentAlpha() const { return std::clamp(m_contentAlpha.value, 0.0f, 1.0f); }
     float ActivityAlpha() const { return std::clamp(m_activityAlpha.value, 0.0f, 1.0f); }
+    float IdleClockAlpha() const { return std::clamp(m_idleClockAlpha.value, 0.0f, 1.0f); }
     float HudAlpha() const { return std::clamp(m_hudAlpha.value, 0.0f, 1.0f); }
     float NotifAlpha() const { return std::clamp(m_notifAlpha.value, 0.0f, 1.0f); }
+    float TimerAlertAlpha() const { return std::clamp(m_timerAlertAlpha.value, 0.0f, 1.0f); }
+    float RawTimerOrbMix() const { return m_timerOrbMix.value; }
+    float TimerOrbHover() const { return std::clamp(m_timerOrbHover.value, 0.0f, 1.0f); }
     float HudValue() const { return std::clamp(m_hudValue.value, 0.0f, 1.0f); }
     float HudMuteMix() const { return std::clamp(m_hudMute.value, 0.0f, 1.0f); }
     float HudIconShake() const { return m_hudIconShake.value; }
@@ -784,12 +879,14 @@ private:
             m_bowDrawElapsed = 0.0f;
         }
 
-        m_collapsedWRef = m_hasActivity ? metrics.activityWidth : metrics.collapsedWidth;
+        m_collapsedWRef = m_hasActivity
+            ? metrics.activityWidth
+            : (metrics.collapsedWidth + (m_timerInIdle ? 28.0f : 0.0f));
         m_expandedWRef = metrics.ExpandedWidthForPage(m_activePage);
         m_collapsedHRef = metrics.barHeight;
         m_expandedHRef = metrics.expandedHeight;
 
-        const auto target = ComputeTargetShape(metrics, m_state, m_hasActivity, m_transient, m_notifWidth, m_activePage);
+        const auto target = ComputeTargetShape(metrics, m_state, m_hasActivity, m_timerInIdle, m_transient, m_notifWidth, m_activePage);
 
         if (m_state == NotchState::Expanded) {
             m_shapeW.SetTarget(target.width, 0.41f, 0.79f);
@@ -801,9 +898,22 @@ private:
                 m_shapeH.velocity = std::max(m_shapeH.velocity, 0.0f) + 70.0f * releasedBow;
             }
             m_activityAlpha.SetTarget(0.0f, 0.14f, 1.0f);
+            m_idleClockAlpha.SetTarget(0.0f, 0.12f, 1.0f);
             m_hudAlpha.SetTarget(0.0f, 0.14f, 1.0f);
             m_notifAlpha.SetTarget(0.0f, 0.14f, 1.0f);
+            m_timerAlertAlpha.SetTarget(0.0f, 0.14f, 1.0f);
             UpdateContentAlphaTarget();
+        } else if (m_transient == TransientMode::TimerFinished) {
+            m_shapeW.SetTarget(target.width, 0.36f, 0.70f);
+            m_shapeH.SetTarget(target.height, 0.38f, 0.74f);
+            m_bottomR.SetTarget(target.bottomRadius, 0.36f, 0.74f);
+            m_earR.SetTarget(target.earRadius, 0.36f, 0.74f);
+            m_contentAlpha.SetTarget(0.0f, 0.14f, 1.0f);
+            m_activityAlpha.SetTarget(0.0f, 0.14f, 1.0f);
+            m_idleClockAlpha.SetTarget(0.0f, 0.12f, 1.0f);
+            m_hudAlpha.SetTarget(0.0f, 0.14f, 1.0f);
+            m_notifAlpha.SetTarget(0.0f, 0.14f, 1.0f);
+            m_timerAlertAlpha.SetTarget(1.0f, 0.20f, 1.0f);
         } else if (m_transient == TransientMode::Hud) {
             m_shapeW.SetTarget(target.width, 0.30f, 0.76f);
             m_shapeH.SetTarget(target.height, 0.30f, 0.80f);
@@ -811,7 +921,9 @@ private:
             m_earR.SetTarget(target.earRadius, 0.30f, 0.80f);
             m_contentAlpha.SetTarget(0.0f, 0.14f, 1.0f);
             m_activityAlpha.SetTarget(0.0f, 0.14f, 1.0f);
+            m_idleClockAlpha.SetTarget(0.0f, 0.12f, 1.0f);
             m_notifAlpha.SetTarget(0.0f, 0.14f, 1.0f);
+            m_timerAlertAlpha.SetTarget(0.0f, 0.14f, 1.0f);
             m_hudAlpha.SetTarget(1.0f, 0.18f, 1.0f);
         } else if (m_transient == TransientMode::Notification) {
             m_shapeW.SetTarget(target.width, 0.38f, 0.72f);
@@ -820,7 +932,9 @@ private:
             m_earR.SetTarget(target.earRadius, 0.38f, 0.74f);
             m_contentAlpha.SetTarget(0.0f, 0.14f, 1.0f);
             m_activityAlpha.SetTarget(0.0f, 0.14f, 1.0f);
+            m_idleClockAlpha.SetTarget(0.0f, 0.12f, 1.0f);
             m_hudAlpha.SetTarget(0.0f, 0.14f, 1.0f);
+            m_timerAlertAlpha.SetTarget(0.0f, 0.14f, 1.0f);
             m_notifAlpha.SetTarget(1.0f, 0.22f, 1.0f);
         } else if (m_state == NotchState::Hover) {
             if (m_bowDrawActive) {
@@ -838,7 +952,9 @@ private:
             m_contentAlpha.SetTarget(0.0f, 0.15f, 1.0f);
             m_hudAlpha.SetTarget(0.0f, 0.16f, 1.0f);
             m_notifAlpha.SetTarget(0.0f, 0.16f, 1.0f);
+            m_timerAlertAlpha.SetTarget(0.0f, 0.16f, 1.0f);
             m_activityAlpha.SetTarget(m_hasActivity ? 1.0f : 0.0f, 0.25f, 1.0f);
+            m_idleClockAlpha.SetTarget((!m_hasActivity && (m_showIdleClock || m_timerInIdle)) ? 1.0f : 0.0f, 0.22f, 1.0f);
         } else {
             m_shapeW.SetTarget(target.width, 0.37f, 0.86f);
             m_shapeH.SetTarget(target.height, 0.38f, 0.86f);
@@ -847,7 +963,9 @@ private:
             m_contentAlpha.SetTarget(0.0f, 0.15f, 1.0f);
             m_hudAlpha.SetTarget(0.0f, 0.18f, 1.0f);
             m_notifAlpha.SetTarget(0.0f, 0.18f, 1.0f);
+            m_timerAlertAlpha.SetTarget(0.0f, 0.16f, 1.0f);
             m_activityAlpha.SetTarget(m_hasActivity ? 1.0f : 0.0f, 0.25f, 1.0f);
+            m_idleClockAlpha.SetTarget((!m_hasActivity && (m_showIdleClock || m_timerInIdle)) ? 1.0f : 0.0f, 0.22f, 1.0f);
         }
     }
 
@@ -855,6 +973,7 @@ private:
         const LayoutMetrics& m,
         NotchState state,
         bool hasActivity,
+        bool timerInIdle,
         TransientMode transient,
         float notifWidth,
         int activePage
@@ -865,6 +984,11 @@ private:
             p.height = m.expandedHeight;
             p.bottomRadius = 26.0f;
             p.earRadius = 13.5f;
+        } else if (transient == TransientMode::TimerFinished) {
+            p.width = 258.0f;
+            p.height = 46.0f;
+            p.bottomRadius = 23.0f;
+            p.earRadius = 11.0f;
         } else if (transient == TransientMode::Hud) {
             p.width = 246.0f;
             p.height = std::max(m.barHeight + 2.0f, 34.0f);
@@ -877,13 +1001,13 @@ private:
             p.bottomRadius = 22.0f;
             p.earRadius = 10.5f;
         } else if (state == NotchState::Hover) {
-            float baseW = hasActivity ? m.activityWidth : m.collapsedWidth;
+            float baseW = hasActivity ? m.activityWidth : (m.collapsedWidth + (timerInIdle ? 28.0f : 0.0f));
             p.width = baseW + 14.0f;
             p.height = m.barHeight + 3.0f;
             p.bottomRadius = 14.0f;
             p.earRadius = 8.5f;
         } else {
-            p.width = hasActivity ? m.activityWidth : m.collapsedWidth;
+            p.width = hasActivity ? m.activityWidth : (m.collapsedWidth + (timerInIdle ? 28.0f : 0.0f));
             p.height = m.barHeight;
             p.bottomRadius = 13.0f;
             p.earRadius = 8.0f;
@@ -909,6 +1033,9 @@ private:
     TransientMode m_transient = TransientMode::None;
     int m_activePage = 0;
     bool m_hasActivity = false;
+    bool m_showIdleClock = true;
+    bool m_timerInIdle = false;
+    bool m_timerOrbHovered = false;
     float m_collapsedWRef = 156.0f;
     float m_expandedWRef = 480.0f;
     float m_collapsedHRef = 32.0f;
@@ -920,8 +1047,13 @@ private:
     Spring m_earR;
     Spring m_contentAlpha;
     Spring m_activityAlpha;
+    Spring m_idleClockAlpha;
     Spring m_hudAlpha;
     Spring m_notifAlpha;
+    Spring m_timerAlertAlpha;
+    Spring m_timerOrbMix;
+    Spring m_timerOrbHover;
+    std::array<Spring, 3> m_timerWheelPos;
     Spring m_hudValue;
     Spring m_hudMute;
     Spring m_hudIconShake;

@@ -41,6 +41,8 @@ constexpr UINT_PTR kTimerDrawerClearConfirm = 21;
 constexpr UINT_PTR kTimerClipCopiedClear = 22;
 constexpr UINT_PTR kTimerDropBridgeRetry = 23;
 constexpr UINT_PTR kTimerExternalDragSafety = 24;
+constexpr UINT_PTR kTimerClipClearConfirm = 25;
+constexpr UINT_PTR kTimerCountdown = 26;
 
 int ButtonScaleIndex(HitId id) {
     switch (id) {
@@ -87,7 +89,7 @@ bool App::Initialize(HINSTANCE hInst, const LaunchOptions& opts) {
     m_metrics.collapsedWidth = static_cast<float>(m_config.collapsedWidth);
     m_metrics.expandedWidth = static_cast<float>(m_config.expandedWidth);
     m_metrics.clockExpandedWidth = std::max(604.0f, m_metrics.expandedWidth + 124.0f);
-    m_metrics.expandedHeight = static_cast<float>(m_config.expandedHeight);
+    m_metrics.expandedHeight = std::max(160.0f, static_cast<float>(m_config.expandedHeight));
     m_baseActivityWidth = std::max(216.0f, m_metrics.collapsedWidth + 62.0f);
     m_maxActivityWidth = std::max(m_baseActivityWidth, std::min(344.0f, m_metrics.expandedWidth - 96.0f));
     m_metrics.activityWidth = m_baseActivityWidth;
@@ -224,7 +226,7 @@ bool App::Initialize(HINSTANCE hInst, const LaunchOptions& opts) {
         RequestLyricsIfNeeded();
     }
 
-    m_animator.Init(m_metrics, m_state, HasCollapsedActivity(), m_activePage);
+    m_animator.Init(m_metrics, m_state, HasCollapsedActivity(), m_activePage, m_config.showIdleClock);
     m_animator.InitPlayState(m_media.isPlaying);
     m_animator.SetMediaLayoutMorph(m_media.hasSession ? 1.0f : 0.0f, true);
     SyncAmbientGlow();
@@ -370,8 +372,17 @@ void App::TransitionTo(NotchState nextState) {
         SetEdgeDocked(false, false);
     }
     if (m_state == NotchState::Expanded && prevState != NotchState::Expanded) {
-        // Auto-open File Drawer (Page 3) when staged files exist (unless media showcase or OLE drag overrides)
-        if (!m_opts.forcedState.has_value() && !m_autoShowcaseExpanded && !m_oleDragActive) {
+        // Auto-open File Drawer (Page 3) when staged files exist (unless timer orb, media showcase, or OLE drag overrides)
+        const bool toTimer = m_expandToTimerPending;
+        m_expandToTimerPending = false;
+        if (toTimer) {
+            CloseReminderInfo(true);
+            CloseScheduleExpand(true);
+            m_selectedCalendarDay = 0;
+            m_activePage = 2;
+            m_animator.SnapPage(2, m_metrics);
+            SyncRemindersCache();
+        } else if (!m_opts.forcedState.has_value() && !m_autoShowcaseExpanded && !m_oleDragActive) {
             const int targetPage = DefaultExpandPage();
             if (m_activePage != targetPage) {
                 CloseReminderInfo(true);
@@ -403,21 +414,36 @@ void App::TransitionTo(NotchState nextState) {
         }
         m_hudActive = false;
         m_notifActive = false;
+        if (m_timerFinishedActive) {
+            m_timerFinishedActive = false;
+            m_timerService.DismissFinished();
+        }
         m_transient = TransientMode::None;
         m_animator.SetTransientMode(m_metrics, TransientMode::None);
     }
     if (m_state != NotchState::Expanded) {
+        if (m_timerWheelDragCol >= 0) {
+            const int col = m_timerWheelDragCol;
+            m_timerWheelDragCol = -1;
+            ReleaseCapture();
+            const float snapped = std::round(m_animator.TimerWheelTarget(col));
+            m_animator.SetTimerWheelTarget(col, snapped, false);
+            m_timerService.SetSetupValue(col, static_cast<int>(std::lround(snapped)));
+            NormalizeTimerWheelValue(col);
+        }
         if (m_editingReminder) {
             EndReminderEdit(true);
         }
         CloseReminderInfo(false);
         CloseScheduleExpand(false);
         m_drawerConfirmClearArmed = false;
+        m_clipConfirmClearArmed = false;
         m_dragCandidateActive = false;
         if (m_window.Hwnd()) {
             KillTimer(m_window.Hwnd(), kTimerMediaAutoCollapse);
             KillTimer(m_window.Hwnd(), kTimerMediaMorphLead);
             KillTimer(m_window.Hwnd(), kTimerDrawerClearConfirm);
+            KillTimer(m_window.Hwnd(), kTimerClipClearConfirm);
         }
         m_autoShowcaseExpanded = false;
         CloseAudioPicker(false);
@@ -434,6 +460,7 @@ void App::TransitionTo(NotchState nextState) {
     }
 
     m_animator.SetState(m_metrics, m_state, HasCollapsedActivity());
+    SyncTimerVisualFlags();
     SyncAmbientGlow();
     m_dirty = true;
     UpdateGuardRect();
@@ -525,6 +552,8 @@ ClipCardVisualAnim App::GetClipCardAnim(uint64_t contentKey, bool isPinned) cons
         out.settleY = it->second.settleY.value;
         out.pinBtnScale = std::max(0.5f, it->second.pinBtnScale.value);
         out.hoverMix = std::clamp(it->second.hover.value, -0.04f, 1.12f);
+        out.offsetY = it->second.offsetY.value;
+        out.floatLift = std::clamp(it->second.floatLift.value, 0.0f, 1.18f);
     } else {
         out.rawPinMix = isPinned ? 1.0f : 0.0f;
         out.settleY = isPinned ? 0.0f : -1.0f;
@@ -573,9 +602,35 @@ void App::RefreshDrawerState() {
             else ++it;
         }
     }
-    if (m_clipCardAnims.size() > 64) {
+    auto hasUnpinnedHistory = [&]() -> bool {
+        for (const auto& h : m_drawer.historyClips) {
+            if (h.kind == ClipContentKind::None) continue;
+            bool pinned = false;
+            for (const auto& p : m_drawer.pinnedClips) {
+                if (p.kind == h.kind && p.contentKey != 0 && p.contentKey == h.contentKey &&
+                    (h.kind != ClipContentKind::Text || p.text == h.text)) {
+                    pinned = true;
+                    break;
+                }
+            }
+            if (!pinned) return true;
+        }
+        return false;
+    };
+    if (!hasUnpinnedHistory()) {
+        m_clipConfirmClearArmed = false;
+        if (m_window.Hwnd()) KillTimer(m_window.Hwnd(), kTimerClipClearConfirm);
+    }
+    if (m_drawer.historyClips.empty() && m_drawer.pinnedClips.empty()) {
+        m_clipboardScrollTarget = 0.0f;
+        m_animator.SetClipboardScrollY(0.0f, true);
+    }
+    if (m_clipCardAnims.size() > 96) {
         for (auto it = m_clipCardAnims.begin(); it != m_clipCardAnims.end(); ) {
-            bool alive = (m_drawer.liveClip.kind != ClipContentKind::None && m_drawer.liveClip.contentKey == it->first);
+            bool alive = false;
+            for (const auto& h : m_drawer.historyClips) {
+                if (h.kind != ClipContentKind::None && h.contentKey == it->first) { alive = true; break; }
+            }
             if (!alive) {
                 for (const auto& p : m_drawer.pinnedClips) {
                     if (p.contentKey == it->first) { alive = true; break; }
@@ -590,7 +645,7 @@ void App::RefreshDrawerState() {
     m_drawerScrollTarget = std::clamp(m_drawerScrollTarget, 0.0f, maxSX);
     m_animator.SetDrawerScrollX(m_drawerScrollTarget, false);
 
-    const float maxSY = ComputeClipboardMaxScrollY(m_drawer, m_metrics.expandedHeight - 28.0f - 24.0f);
+    const float maxSY = ComputeClipboardMaxScrollY(m_drawer, m_metrics.PageContentHeight() - 24.0f);
     m_clipboardScrollTarget = std::clamp(m_clipboardScrollTarget, 0.0f, maxSY);
     m_animator.SetClipboardScrollY(m_clipboardScrollTarget, false);
 
@@ -598,6 +653,7 @@ void App::RefreshDrawerState() {
     if (prevActivity != nowActivity && m_state != NotchState::Expanded) {
         m_animator.SetState(m_metrics, m_state, nowActivity);
     }
+    SyncTimerVisualFlags();
     m_settingsWindow.NotifyDrawerCountsChanged(
         static_cast<int>(m_drawer.files.size()),
         static_cast<int>(m_drawer.pinnedClips.size())
@@ -624,7 +680,7 @@ void App::RefreshAudioDevices() {
     m_audioDevices = m_hudService.GetAudioOutputs();
     if (m_audioPickerOpen) {
         const float listViewportH = m_media.hasSession
-            ? std::max(1.0f, (m_metrics.expandedHeight - 28.0f) - 26.0f)
+            ? std::max(1.0f, m_metrics.PageContentHeight() - 26.0f)
             : (116.0f - 7.0f - 28.0f);
         const float maxScroll = ComputeAudioPickerMaxScrollY(m_audioDevices.size(), listViewportH);
         m_audioPickerScrollTarget = std::clamp(m_audioPickerScrollTarget, 0.0f, maxScroll);
@@ -884,6 +940,7 @@ void App::RefreshMediaState() {
     }
 
     SyncAmbientGlow();
+    SyncTimerVisualFlags();
     RequestLyricsIfNeeded();
     UpdateLyricsTimeline(0.0f, false, false);
     m_dirty = true;
@@ -916,6 +973,12 @@ void App::SyncAmbientGlow() {
         m_animator.SetGlow(false, D2D1::ColorF(0, 0, 0, 0));
         return;
     }
+    // Keep TimerFinished alert pill pure OLED pitch black (1:1 Image 2 contrast)
+    if (m_state != NotchState::Expanded &&
+        m_transient == TransientMode::TimerFinished) {
+        m_animator.SetGlow(false, D2D1::ColorF(0, 0, 0, 0));
+        return;
+    }
     if (m_state != NotchState::Expanded &&
         m_transient == TransientMode::Notification &&
         m_activeNotif.hasAccent) {
@@ -931,7 +994,9 @@ void App::SyncAmbientGlow() {
 
 void App::UpdateTransientMode() {
     TransientMode next = TransientMode::None;
-    if (m_hudActive) {
+    if (m_timerFinishedActive && !m_zorder.IsHiddenForFullscreen()) {
+        next = TransientMode::TimerFinished;
+    } else if (m_hudActive) {
         next = TransientMode::Hud;
     } else if (m_notifActive) {
         next = TransientMode::Notification;
@@ -946,6 +1011,7 @@ void App::UpdateTransientMode() {
             }
         }
         m_animator.SetTransientMode(m_metrics, m_transient);
+        SyncTimerVisualFlags();
         SyncAmbientGlow();
         UpdateGuardRect();
         m_dirty = true;
@@ -1069,6 +1135,58 @@ void App::DismissNotification() {
         UpdateTransientMode();
         UpdateDynamicTimers();
         EvaluateMaximizedDockState(false);
+    }
+}
+
+void App::SyncTimerVisualFlags() {
+    const bool active = m_timerService.IsActive();
+    const bool hasAct = HasCollapsedActivity();
+    const bool inIdle = (!hasAct && active);
+    const bool showOrb = (hasAct && active &&
+                          m_state != NotchState::Expanded &&
+                          m_transient == TransientMode::None &&
+                          !m_edgeDocked &&
+                          !m_zorder.IsHiddenForFullscreen());
+    if (!showOrb) {
+        m_animator.SetTimerOrbHovered(false);
+    }
+    m_animator.SetTimerCollapsedFlags(m_metrics, inIdle, showOrb);
+    UpdateDynamicTimers();
+}
+
+void App::DismissTimerFinished() {
+    m_timerFinishedActive = false;
+    m_timerService.DismissFinished();
+    UpdateTransientMode();
+    SyncTimerVisualFlags();
+    EvaluateMaximizedDockState(false);
+    m_dirty = true;
+}
+
+void App::ExpandToTimerPage() {
+    if (m_window.Hwnd()) {
+        KillTimer(m_window.Hwnd(), kTimerHoverDwell);
+    }
+    if (m_edgeDocked) {
+        SetEdgeDocked(false, false);
+    }
+    m_expandToTimerPending = true;
+    m_activePage = 2;
+    m_animator.SnapPage(2, m_metrics);
+    TransitionTo(NotchState::Expanded);
+    m_expandToTimerPending = false;
+    m_dirty = true;
+}
+
+void App::NormalizeTimerWheelValue(int col) {
+    if (col < 0 || col >= 3) {
+        return;
+    }
+    const float maxVal = (col == 0) ? 24.0f : 60.0f;
+    const float target = m_animator.TimerWheelTarget(col);
+    if (std::fabs(target) > maxVal * 4.0f) {
+        const float cycles = std::floor(target / maxVal);
+        m_animator.ShiftTimerWheelValue(col, -cycles * maxVal);
     }
 }
 
@@ -1260,7 +1378,7 @@ void App::UpdateLyricsTimeline(float dt, bool snapScroll, bool trackChanged) {
     // Expanded right column cached layouts, scroll target, and smooth per-line focus
     if (hasReady) {
         const float rightColW = std::max(40.0f, (m_metrics.expandedWidth - 36.0f) * 0.5f - 14.0f);
-        const float viewportH = std::max(40.0f, m_metrics.expandedHeight - 28.0f);
+        const float viewportH = std::max(40.0f, m_metrics.PageContentHeight());
         m_lyricsRenderer.EnsureLayouts(m_renderer, m_lyrics, rightColW, m_config.showTranslation);
         const float targetScrollY = m_lyricsRenderer.UpdateScrollAndFocus(nextIdx, viewportH, dt, snapScroll);
         m_animator.SetLyricScrollTarget(targetScrollY, snapScroll);
@@ -1373,6 +1491,7 @@ void App::OpenSettingsWindow() {
 
 void App::OnSettingsConfigChanged() {
     ApplyTypographyChange();
+    m_animator.SetShowIdleClock(m_config.showIdleClock);
     m_zorder.SetHideInFullscreen(m_config.hideInFullscreen);
     if (!m_config.enableSystemHud && m_hudActive) {
         DismissHud();
@@ -1469,6 +1588,31 @@ void App::UpdateDynamicTimers() {
     } else if (!wantNotifMarquee && m_notifMarqueeTimerActive) {
         KillTimer(hwnd, kTimerNotifMarquee);
         m_notifMarqueeTimerActive = false;
+    }
+
+    if (!m_timerService.IsRunning()) {
+        if (m_timerTickIntervalMs != 0) {
+            KillTimer(hwnd, kTimerCountdown);
+            m_timerTickIntervalMs = 0;
+        }
+    } else {
+        const bool visibleOnTimer = (m_state == NotchState::Expanded && m_activePage == 2);
+        const bool visibleCollapsed = (m_state != NotchState::Expanded &&
+                                       m_transient == TransientMode::None &&
+                                       !settledDocked);
+        const bool timerVisible = !m_zorder.IsHiddenForFullscreen() && (visibleOnTimer || visibleCollapsed);
+        UINT desiredMs = 250u;
+        if (!timerVisible) {
+            const uint64_t remMs = m_timerService.GetRemainingMs(GetTickCount64());
+            desiredMs = static_cast<UINT>(std::clamp<uint64_t>(remMs + 20ull, 50ull, 60000ull));
+        } else {
+            const uint64_t totalMs = m_timerService.LastDurationMs();
+            desiredMs = (totalMs <= 20000ull) ? 66u : ((totalMs <= 120000ull) ? 125u : 250u);
+        }
+        if (desiredMs != m_timerTickIntervalMs) {
+            SetTimer(hwnd, kTimerCountdown, desiredMs, nullptr);
+            m_timerTickIntervalMs = desiredMs;
+        }
     }
 }
 
@@ -1572,7 +1716,7 @@ void App::SetEdgeDocked(bool docked, bool snap) {
         m_snapNextLyricScroll = true;
     }
     m_animator.SetEdgeDocked(docked, snap);
-    UpdateDynamicTimers();
+    SyncTimerVisualFlags();
     m_dirty = true;
 }
 
@@ -1632,7 +1776,15 @@ void App::EvaluateMaximizedDockState(bool immediateForHideMode) {
 void App::UpdateGuardRect() {
     const float centerX = m_renderer.DipWidth() * 0.5f;
     const float scale = m_window.Scale();
-    D2D1_RECT_F curBounds = GetNotchBounds(ComputeEffectiveShape(centerX));
+    const NotchGeometryParams effShape = ComputeEffectiveShape(centerX);
+    D2D1_RECT_F curBounds = GetNotchBounds(effShape);
+    const float orbMix = m_animator.RawTimerOrbMix();
+    if (orbMix > 0.05f) {
+        const float orbBaseR = std::clamp(effShape.height * 0.45f, 12.0f, 14.8f);
+        const float mainRight = effShape.centerX + effShape.width * 0.5f;
+        const float detachedRight = mainRight + effShape.earRadius * 1.15f + 4.5f + orbBaseR * 2.0f + 4.0f;
+        curBounds.right = std::max(curBounds.right, mainRight + (detachedRight - mainRight) * std::clamp(orbMix, 0.0f, 1.0f));
+    }
     if (m_edgeDocked) {
         const int sens = EffectiveEdgeSensitivity();
         const float trigHalfW = kEdgeTrigW[sens] * 0.5f;
@@ -2016,6 +2168,7 @@ void App::ApplyFullscreenState(bool fullscreen) {
             m_animator.SetState(m_metrics, m_state, HasCollapsedActivity());
         }
         m_animator.SetFullscreenHidden(true);
+        SyncTimerVisualFlags();
         SyncDropHelperGeometry();
         UpdateDynamicTimers();
         m_dirty = true;
@@ -2040,6 +2193,10 @@ void App::ApplyFullscreenState(bool fullscreen) {
             SetEdgeDocked(false, true);
             EvaluateMaximizedDockState(true);
         }
+        if (m_timerFinishedActive) {
+            UpdateTransientMode();
+        }
+        SyncTimerVisualFlags();
         m_snapNextLyricScroll = true;
         SyncDropHelperGeometry();
         UpdateDynamicTimers();
@@ -2102,8 +2259,9 @@ void App::Frame() {
 
     uint64_t hoveredClipKey = 0;
     if (m_state == NotchState::Expanded && m_activePage == 3) {
-        if (m_hoveredHit == HitId::ClipboardLiveCard || m_hoveredHit == HitId::ClipboardLivePin) {
-            hoveredClipKey = m_drawer.liveClip.contentKey;
+        if ((m_hoveredHit == HitId::ClipboardLiveCard || m_hoveredHit == HitId::ClipboardLivePin) &&
+            m_hoveredHitPayload >= 0 && m_hoveredHitPayload < static_cast<int>(m_drawer.historyClips.size())) {
+            hoveredClipKey = m_drawer.historyClips[static_cast<size_t>(m_hoveredHitPayload)].contentKey;
         } else if ((m_hoveredHit == HitId::ClipboardPinnedCard || m_hoveredHit == HitId::ClipboardPinnedUnpin) &&
                    m_hoveredHitPayload >= 0 && m_hoveredHitPayload < static_cast<int>(m_drawer.pinnedClips.size())) {
             hoveredClipKey = m_drawer.pinnedClips[static_cast<size_t>(m_hoveredHitPayload)].contentKey;
@@ -2125,6 +2283,11 @@ void App::Frame() {
             anim.pinBtnScale.Snap(1.0f);
             anim.hover.epsilon = 0.002f;
             anim.hover.Snap(wantHover ? 1.0f : 0.0f);
+            anim.offsetY.epsilon = 0.25f;
+            anim.offsetY.tailCushion = 0.35f;
+            anim.offsetY.Snap(0.0f);
+            anim.floatLift.epsilon = 0.004f;
+            anim.floatLift.Snap(0.0f);
         }
         if (isPinned != anim.lastPinned) {
             anim.lastPinned = isPinned;
@@ -2133,14 +2296,35 @@ void App::Frame() {
             anim.pinBtnScale.SetTarget(1.0f, 0.26f, isPinned ? 0.52f : 0.58f);
             anim.pinBtnScale.velocity += isPinned ? 2.6f : -1.8f;
             if (isPinned) {
-                // In-place downward ground-settle thud ("固定在地上")
                 anim.settleY.SetTarget(0.0f, 0.28f, 0.58f);
                 anim.settleY.velocity += 22.0f;
+                if (anim.hasLastContentY) {
+                    anim.pendingPinFlight = true;
+                    anim.pinLiftLowering = false;
+                    anim.pinLiftTimer = 0.0f;
+                    anim.floatLift.Snap(0.18f);
+                    anim.floatLift.SetTarget(1.0f, 0.16f, 0.72f);
+                    // Scroll back to top smoothly so the user sees the pinned card land in 已固定
+                    m_clipboardScrollTarget = 0.0f;
+                    m_animator.SetClipboardScrollY(0.0f, false);
+                }
             } else {
-                // Lift gently back into floating state
                 anim.settleY.SetTarget(-1.0f, 0.32f, 0.72f);
                 anim.settleY.velocity -= 9.0f;
+                if (anim.hasLastContentY) {
+                    anim.pendingPinFlight = true;
+                    anim.pinLiftLowering = true;
+                    anim.floatLift.SetTarget(0.0f, 0.20f, 0.80f);
+                }
             }
+        }
+        if (!anim.pinLiftLowering && anim.floatLift.target > 0.5f) {
+            anim.pinLiftTimer += dt;
+            if (anim.pinLiftTimer >= 0.20f) {
+                anim.pinLiftLowering = true;
+                anim.floatLift.SetTarget(0.0f, 0.30f, 0.72f);
+            }
+            m_drawerHoverAnimating = true;
         }
         if (wantHover != anim.targetHovered) {
             anim.targetHovered = wantHover;
@@ -2150,13 +2334,28 @@ void App::Frame() {
         anim.settleY.Step(dt);
         anim.pinBtnScale.Step(dt);
         anim.hover.Step(dt);
+        anim.offsetY.Step(dt);
+        anim.floatLift.Step(dt);
         if (!anim.pinMix.IsSettled() || !anim.settleY.IsSettled() ||
-            !anim.pinBtnScale.IsSettled() || !anim.hover.IsSettled()) {
+            !anim.pinBtnScale.IsSettled() || !anim.hover.IsSettled() ||
+            !anim.offsetY.IsSettled() || !anim.floatLift.IsSettled() ||
+            anim.pendingPinFlight) {
             m_drawerHoverAnimating = true;
         }
     };
-    if (m_drawer.liveClip.kind != ClipContentKind::None && !m_drawer.liveIsAlreadyPinned) {
-        stepClipAnim(m_drawer.liveClip.contentKey, false);
+    for (const auto& h : m_drawer.historyClips) {
+        if (h.kind == ClipContentKind::None || h.contentKey == 0) continue;
+        bool isAlreadyPinned = false;
+        for (const auto& p : m_drawer.pinnedClips) {
+            if (p.kind == h.kind && p.contentKey == h.contentKey &&
+                (h.kind != ClipContentKind::Text || p.text == h.text)) {
+                isAlreadyPinned = true;
+                break;
+            }
+        }
+        if (!isAlreadyPinned) {
+            stepClipAnim(h.contentKey, false);
+        }
     }
     for (const auto& p : m_drawer.pinnedClips) {
         stepClipAnim(p.contentKey, true);
@@ -2212,8 +2411,10 @@ void App::Frame() {
 
     const float contentAlpha = m_animator.ContentAlpha() * innerVisFade;
     const float activityAlpha = m_animator.ActivityAlpha() * innerVisFade;
+    const float idleClockAlpha = m_animator.IdleClockAlpha() * innerVisFade;
     const float hudAlpha = m_animator.HudAlpha() * innerVisFade;
     const float notifAlpha = m_animator.NotifAlpha() * innerVisFade;
+    const float timerAlertAlpha = m_animator.TimerAlertAlpha() * innerVisFade;
     const float pageFactor = std::clamp(1.0f - std::fabs(m_animator.PageOffset()), 0.0f, 1.0f);
     const float mediaGlow = m_animator.ContentAlpha() * pageFactor;
     const float notifGlow = m_animator.NotifAlpha() * 0.78f;
@@ -2330,6 +2531,22 @@ void App::Frame() {
     ui.getDrawerCardHover = [this](uint64_t id) {
         return GetDrawerCardHover(id);
     };
+    ui.onClipCardLayout = [this](uint64_t contentKey, float contentY) {
+        if (contentKey == 0) return;
+        auto& anim = m_clipCardAnims[contentKey];
+        if (anim.pendingPinFlight && anim.hasLastContentY) {
+            const float deltaY = std::clamp(anim.lastContentY - contentY, -400.0f, 400.0f);
+            if (std::fabs(deltaY) > 1.0f) {
+                anim.offsetY.Snap(deltaY);
+                anim.offsetY.SetTarget(0.0f, anim.pinLiftLowering ? 0.34f : 0.44f, anim.pinLiftLowering ? 0.82f : 0.76f);
+                m_drawerHoverAnimating = true;
+                m_dirty = true;
+            }
+            anim.pendingPinFlight = false;
+        }
+        anim.lastContentY = contentY;
+        anim.hasLastContentY = true;
+    };
     ui.getClipCardAnim = [this](uint64_t contentKey, bool isPinned) {
         return GetClipCardAnim(contentKey, isPinned);
     };
@@ -2339,7 +2556,19 @@ void App::Frame() {
     ui.clipboardScrollY = m_animator.ClipboardScrollY();
     ui.clipboardSyncEnabled = m_config.enableClipboardSync;
     ui.drawerConfirmClearArmed = m_drawerConfirmClearArmed;
+    ui.clipConfirmClearArmed = m_clipConfirmClearArmed;
     ui.copiedClipFeedbackId = m_copiedClipFeedbackId;
+
+    const uint64_t timerNowMs = ui.frameTickMs;
+    ui.timerState = m_timerService.State();
+    ui.timerRemainingMs = m_timerService.GetRemainingMs(timerNowMs);
+    ui.timerSetupTotalMs = m_timerService.SetupTotalMs();
+    ui.timerRemainingFrac = m_timerService.GetRemainingFraction(timerNowMs);
+    for (int c = 0; c < 3; ++c) {
+        ui.timerWheelPos[c] = m_animator.TimerWheelPos(c);
+    }
+    ui.showIdleClock = m_config.showIdleClock;
+    ui.timerOrbHover = m_animator.TimerOrbHover();
 
     const D2D1_RECT_F shapeBodyRect = D2D1::RectF(
         rawShape.centerX - rawShape.width * 0.5f,
@@ -2347,6 +2576,28 @@ void App::Frame() {
         rawShape.centerX + rawShape.width * 0.5f,
         rawShape.height
     );
+
+    // Draw idle collapsed iOS clock (when no media or drawer activity is active)
+    if (idleClockAlpha > 0.005f && shapeGeo) {
+        D2D1_LAYER_PARAMETERS1 lp = D2D1::LayerParameters1(
+            D2D1::InfiniteRect(),
+            shapeGeo.Get(),
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            D2D1::IdentityMatrix(),
+            1.0f,
+            nullptr,
+            D2D1_LAYER_OPTIONS1_NONE
+        );
+        dc->PushLayer(lp, nullptr);
+        if (hasInnerTransform) {
+            dc->SetTransform(innerTransform);
+        }
+        DrawCollapsedIdleClock(m_renderer, shapeBodyRect, ui, idleClockAlpha, m_hitTargets);
+        if (hasInnerTransform) {
+            dc->SetTransform(D2D1::Matrix3x2F::Identity());
+        }
+        dc->PopLayer();
+    }
 
     // Draw collapsed activity
     if (activityAlpha > 0.005f && shapeGeo) {
@@ -2419,6 +2670,39 @@ void App::Frame() {
         dc->PopLayer();
     }
 
+    // Draw Timer-finished alert banner (Priority 0)
+    if (timerAlertAlpha > 0.005f && shapeGeo) {
+        D2D1_LAYER_PARAMETERS1 lp = D2D1::LayerParameters1(
+            D2D1::InfiniteRect(),
+            shapeGeo.Get(),
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            D2D1::IdentityMatrix(),
+            1.0f,
+            nullptr,
+            D2D1_LAYER_OPTIONS1_NONE
+        );
+        dc->PushLayer(lp, nullptr);
+        if (hasInnerTransform) {
+            dc->SetTransform(innerTransform);
+        }
+        DrawTimerAlertBanner(m_renderer, shapeBodyRect, ui, timerAlertAlpha, m_hitTargets);
+        if (hasInnerTransform) {
+            dc->SetTransform(D2D1::Matrix3x2F::Identity());
+        }
+        dc->PopLayer();
+    }
+
+    // Draw detached black satellite timer orb outside the main notch clip so it separates cleanly
+    if (m_animator.RawTimerOrbMix() > 0.01f && innerVisFade > 0.005f) {
+        if (hasInnerTransform) {
+            dc->SetTransform(innerTransform);
+        }
+        DrawTimerSatelliteOrb(m_renderer, shape, m_animator.RawTimerOrbMix(), ui, innerVisFade, m_hitTargets);
+        if (hasInnerTransform) {
+            dc->SetTransform(D2D1::Matrix3x2F::Identity());
+        }
+    }
+
     // Draw expanded header and horizontally sliding pages
     if (contentAlpha > 0.005f && shapeGeo) {
         D2D1_LAYER_PARAMETERS1 lp = D2D1::LayerParameters1(
@@ -2450,10 +2734,10 @@ void App::Frame() {
                 continue;
             }
             D2D1_RECT_F pageRect = D2D1::RectF(
-                pageCx - pageW * 0.5f + 18.0f,
-                11.0f,
-                pageCx + pageW * 0.5f - 18.0f,
-                m_metrics.expandedHeight - 17.0f
+                pageCx - pageW * 0.5f + LayoutMetrics::kPagePadX,
+                LayoutMetrics::kPagePadTop,
+                pageCx + pageW * 0.5f - LayoutMetrics::kPagePadX,
+                m_metrics.expandedHeight - LayoutMetrics::kPagePadBottom
             );
             auto& hitsTarget = (p == m_activePage) ? m_hitTargets : dummyHits;
             switch (p) {
@@ -2483,8 +2767,8 @@ void App::Frame() {
             }
         }
 
-        // Bottom floating scale-gradient page dots
-        DrawPageIndicator(m_renderer, expRect, ui, m_hitTargets);
+        // Top-left representative iOS page logos (no text labels, dynamic highlight + scale morph)
+        DrawTopPageTabs(m_renderer, expRect, ui, m_hitTargets);
 
         if (hasInnerTransform) {
             dc->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -2561,6 +2845,19 @@ void App::OnMouseMove(float dipX, float dipY) {
         return;
     }
 
+    if (m_timerWheelDragCol >= 0) {
+        const int col = m_timerWheelDragCol;
+        if (std::fabs(dipY - m_timerWheelDragStartY) >= 2.5f) {
+            m_timerWheelDragged = true;
+        }
+        const float deltaRows = (m_timerWheelDragStartY - dipY) / 18.0f;
+        const float nextTarget = m_timerWheelDragStartVal + deltaRows;
+        m_animator.SetTimerWheelTarget(col, nextTarget, false, true);
+        m_timerService.SetSetupValue(col, static_cast<int>(std::lround(nextTarget)));
+        m_dirty = true;
+        return;
+    }
+
     if (m_window.Hwnd()) {
         KillTimer(m_window.Hwnd(), kTimerCollapseDelay);
         KillTimer(m_window.Hwnd(), kTimerMaxAutoDock);
@@ -2583,6 +2880,16 @@ void App::OnMouseMove(float dipX, float dipY) {
             }
             return;
         }
+        if (m_state != NotchState::Expanded && m_transient == TransientMode::TimerFinished) {
+            int hitPayload = -1;
+            const HitId hit = HitTest(dipX, dipY, &hitPayload);
+            if (hit != m_hoveredHit) {
+                m_hoveredHit = hit;
+                m_hoveredHitPayload = hitPayload;
+                m_dirty = true;
+            }
+            return;
+        }
         if (m_state != NotchState::Expanded && m_transient == TransientMode::Hud) {
             KillTimer(m_window.Hwnd(), kTimerHudDismiss);
             return;
@@ -2594,6 +2901,22 @@ void App::OnMouseMove(float dipX, float dipY) {
                 UpdateDynamicTimers();
                 m_dirty = true;
             }
+            return;
+        }
+    }
+
+    if (m_state != NotchState::Expanded && m_transient == TransientMode::None && m_animator.RawTimerOrbMix() > 0.35f) {
+        const HitId hit = HitTest(dipX, dipY);
+        const bool overOrb = (hit == HitId::TimerOrb);
+        m_animator.SetTimerOrbHovered(overOrb);
+        if (overOrb) {
+            if (m_window.Hwnd()) {
+                KillTimer(m_window.Hwnd(), kTimerHoverDwell);
+            }
+            if (m_state == NotchState::Hover) {
+                TransitionTo(NotchState::Collapsed);
+            }
+            m_dirty = true;
             return;
         }
     }
@@ -2615,8 +2938,9 @@ void App::OnMouseMove(float dipX, float dipY) {
             if (dragHit == HitId::DrawerFileCard && dragPayload >= 0 &&
                 dragPayload < static_cast<int>(m_drawer.files.size())) {
                 m_drawerService.StartFileDragOut({ m_drawer.files[static_cast<size_t>(dragPayload)].path });
-            } else if (dragHit == HitId::ClipboardLiveCard && m_drawer.liveClip.kind != ClipContentKind::None) {
-                m_drawerService.StartClipDragOut(1);
+            } else if (dragHit == HitId::ClipboardLiveCard && dragPayload >= 0 &&
+                       dragPayload < static_cast<int>(m_drawer.historyClips.size())) {
+                m_drawerService.StartClipDragOut(m_drawer.historyClips[static_cast<size_t>(dragPayload)].id);
             } else if (dragHit == HitId::ClipboardPinnedCard && dragPayload >= 0 &&
                        dragPayload < static_cast<int>(m_drawer.pinnedClips.size())) {
                 m_drawerService.StartClipDragOut(m_drawer.pinnedClips[static_cast<size_t>(dragPayload)].id);
@@ -2678,6 +3002,7 @@ void App::OnMouseLeave() {
         m_dirty = true;
     }
     m_animator.SetBatteryRingHovered(-1);
+    m_animator.SetTimerOrbHovered(false);
     if (m_pressedHit != HitId::None) {
         int idx = ButtonScaleIndex(m_pressedHit);
         if (idx >= 0) {
@@ -2743,6 +3068,16 @@ void App::OnLButtonDown(float dipX, float dipY) {
         return;
     }
     if (m_state != NotchState::Expanded) {
+        if (m_transient == TransientMode::TimerFinished) {
+            int hitPayload = -1;
+            const HitId hit = HitTest(dipX, dipY, &hitPayload);
+            if (hit == HitId::TimerAlertRestart || hit == HitId::TimerAlertClose) {
+                m_pressedHit = hit;
+                m_pressedHitPayload = hitPayload;
+                m_dirty = true;
+            }
+            return;
+        }
         if (m_transient == TransientMode::Hud) {
             const HitId hit = HitTest(dipX, dipY);
             if (hit == HitId::HudIcon && m_hud.kind == HudKind::Volume) {
@@ -2764,6 +3099,13 @@ void App::OnLButtonDown(float dipX, float dipY) {
             DismissNotification();
             NotificationService::ActivateSourceApp(target);
             return;
+        }
+        if (m_transient == TransientMode::None) {
+            const HitId hit = HitTest(dipX, dipY);
+            if (hit == HitId::TimerOrb || hit == HitId::TimerIdleRing) {
+                ExpandToTimerPage();
+                return;
+            }
         }
         if (!m_opts.forcedState.has_value()) {
             if (m_window.Hwnd()) {
@@ -2795,6 +3137,21 @@ void App::OnLButtonDown(float dipX, float dipY) {
     if (m_activePage == 2 && m_infoReminderId != 0 &&
         (hit == HitId::None || hit == HitId::ReminderNewRow)) {
         CloseReminderInfo(false);
+    }
+    if (m_activePage == 2 && m_infoReminderId == 0 && !m_timerService.IsActive() &&
+        (hit == HitId::TimerWheelHour || hit == HitId::TimerWheelMin || hit == HitId::TimerWheelSec) &&
+        hitPayload >= 0 && hitPayload < 3) {
+        m_timerWheelDragCol = hitPayload;
+        m_timerWheelDragStartY = dipY;
+        m_timerWheelDragStartVal = m_animator.TimerWheelTarget(hitPayload);
+        m_timerWheelDragged = false;
+        m_pressedHit = hit;
+        m_pressedHitPayload = hitPayload;
+        if (m_window.Hwnd()) {
+            SetCapture(m_window.Hwnd());
+        }
+        m_dirty = true;
+        return;
     }
     m_pressedHit = hit;
     m_pressedHitPayload = hitPayload;
@@ -2831,7 +3188,54 @@ void App::OnLButtonUp(float dipX, float dipY) {
         m_dirty = true;
         return;
     }
+    if (m_timerWheelDragCol >= 0) {
+        const int col = m_timerWheelDragCol;
+        const bool dragged = m_timerWheelDragged;
+        m_timerWheelDragCol = -1;
+        m_timerWheelDragged = false;
+        m_pressedHit = HitId::None;
+        m_pressedHitPayload = -1;
+        ReleaseCapture();
+        float nextTarget = std::round(m_animator.TimerWheelTarget(col));
+        if (!dragged) {
+            const float pageTop = LayoutMetrics::kPagePadTop;
+            const float contentH = m_metrics.PageContentHeight();
+            const float y = pageTop + std::max(0.0f, (contentH - 116.0f) * 0.5f);
+            const float wheelCy = 0.5f * ((y + 2.0f) + (y + 114.0f - kTimerWheelBottomInset));
+            if (dipY < wheelCy - 12.0f) {
+                nextTarget -= 1.0f;
+            } else if (dipY > wheelCy + 12.0f) {
+                nextTarget += 1.0f;
+            }
+        }
+        m_animator.SetTimerWheelTarget(col, nextTarget, false);
+        m_timerService.SetSetupValue(col, static_cast<int>(std::lround(nextTarget)));
+        NormalizeTimerWheelValue(col);
+        m_dirty = true;
+        return;
+    }
     if (m_state != NotchState::Expanded) {
+        if (m_transient == TransientMode::TimerFinished) {
+            int hitPayload = -1;
+            const HitId hit = HitTest(dipX, dipY, &hitPayload);
+            const HitId pressed = m_pressedHit;
+            m_pressedHit = HitId::None;
+            m_pressedHitPayload = -1;
+            if (hit == pressed) {
+                if (hit == HitId::TimerAlertRestart) {
+                    m_timerService.Restart(GetTickCount64());
+                    m_timerFinishedActive = false;
+                    UpdateTransientMode();
+                    SyncTimerVisualFlags();
+                    SyncAmbientGlow();
+                    m_dirty = true;
+                } else if (hit == HitId::TimerAlertClose) {
+                    DismissTimerFinished();
+                }
+            } else {
+                m_dirty = true;
+            }
+        }
         return;
     }
 
@@ -2899,6 +3303,14 @@ void App::OnLButtonUp(float dipX, float dipY) {
             m_hudService.RefreshAudioOutputs();
             m_dirty = true;
         }
+        break;
+    case HitId::MediaToggleTrans:
+        m_config.showTranslation = !m_config.showTranslation;
+        m_lyricsRenderer.ClearCache();
+        UpdateLyricsTimeline(0.0f, true, false);
+        Config::Save(m_config);
+        m_settingsWindow.NotifyConfigChangedExternally();
+        m_dirty = true;
         break;
     case HitId::ReminderNewRow:
         if (!m_editingReminder) {
@@ -2987,6 +3399,40 @@ void App::OnLButtonUp(float dipX, float dipY) {
             m_dirty = true;
         }
         break;
+    case HitId::TimerCancel:
+        if (m_timerService.IsActive()) {
+            m_timerService.Cancel();
+            for (int c = 0; c < 3; ++c) {
+                m_animator.SetTimerWheelTarget(c, static_cast<float>(m_timerService.SetupValue(c)), true);
+            }
+        } else {
+            m_timerService.ResetSetupToZero();
+            const float maxVals[3] = { 24.0f, 60.0f, 60.0f };
+            for (int c = 0; c < 3; ++c) {
+                const float cur = m_animator.TimerWheelTarget(c);
+                const float nearestZero = std::round(cur / maxVals[c]) * maxVals[c];
+                m_animator.SetTimerWheelTarget(c, nearestZero, false);
+            }
+        }
+        SyncTimerVisualFlags();
+        m_dirty = true;
+        break;
+    case HitId::TimerStartPause: {
+        const uint64_t nowMs = GetTickCount64();
+        const TimerState ts = m_timerService.State();
+        if (ts == TimerState::Idle || ts == TimerState::Finished) {
+            m_timerService.Start(nowMs);
+        } else if (ts == TimerState::Running) {
+            m_timerService.Pause(nowMs);
+        } else if (ts == TimerState::Paused) {
+            m_timerService.Resume(nowMs);
+        }
+        m_timerFinishedActive = false;
+        UpdateTransientMode();
+        SyncTimerVisualFlags();
+        m_dirty = true;
+        break;
+    }
     case HitId::CalendarDay: {
         SYSTEMTIME stNow{};
         GetLocalTime(&stNow);
@@ -3061,17 +3507,53 @@ void App::OnLButtonUp(float dipX, float dipY) {
             }
         }
         break;
+    case HitId::ClipboardClearAll: {
+        bool hasUnpinned = false;
+        for (const auto& h : m_drawer.historyClips) {
+            if (h.kind == ClipContentKind::None) continue;
+            bool pinned = false;
+            for (const auto& p : m_drawer.pinnedClips) {
+                if (p.kind == h.kind && p.contentKey != 0 && p.contentKey == h.contentKey &&
+                    (h.kind != ClipContentKind::Text || p.text == h.text)) {
+                    pinned = true;
+                    break;
+                }
+            }
+            if (!pinned) { hasUnpinned = true; break; }
+        }
+        if (hasUnpinned) {
+            if (!m_clipConfirmClearArmed) {
+                m_clipConfirmClearArmed = true;
+                if (m_window.Hwnd()) SetTimer(m_window.Hwnd(), kTimerClipClearConfirm, 3500, nullptr);
+                m_dirty = true;
+            } else {
+                m_clipConfirmClearArmed = false;
+                if (m_window.Hwnd()) KillTimer(m_window.Hwnd(), kTimerClipClearConfirm);
+                if ((m_copiedClipFeedbackId & 0x4000000000000000ull) != 0) {
+                    m_copiedClipFeedbackId = 0;
+                }
+                m_drawerService.ClearAllClipboard();
+                RefreshDrawerState();
+            }
+        }
+        break;
+    }
     case HitId::ClipboardLiveCard:
-        if (m_drawer.liveClip.kind != ClipContentKind::None &&
-            m_drawerService.CopyClipboardItemToSystem(m_window.Hwnd(), 1)) {
-            m_copiedClipFeedbackId = 1;
-            if (m_window.Hwnd()) SetTimer(m_window.Hwnd(), kTimerClipCopiedClear, 1100, nullptr);
-            m_dirty = true;
+        if (hitPayload >= 0 && hitPayload < static_cast<int>(m_drawer.historyClips.size())) {
+            const uint64_t cid = m_drawer.historyClips[static_cast<size_t>(hitPayload)].id;
+            if (m_drawerService.CopyClipboardItemToSystem(m_window.Hwnd(), cid)) {
+                m_copiedClipFeedbackId = cid;
+                if (m_window.Hwnd()) SetTimer(m_window.Hwnd(), kTimerClipCopiedClear, 1100, nullptr);
+                RefreshDrawerState();
+            }
         }
         break;
     case HitId::ClipboardLivePin:
-        if (m_drawerService.PinLiveClipboard()) {
-            RefreshDrawerState();
+        if (hitPayload >= 0 && hitPayload < static_cast<int>(m_drawer.historyClips.size())) {
+            const uint64_t cid = m_drawer.historyClips[static_cast<size_t>(hitPayload)].id;
+            if (m_drawerService.PinClipboardItem(cid)) {
+                RefreshDrawerState();
+            }
         }
         break;
     case HitId::ClipboardPinnedCard:
@@ -3102,6 +3584,16 @@ void App::OnCancelMode() {
         if (!m_isMouseInside && m_window.Hwnd() && m_hudActive) {
             SetTimer(m_window.Hwnd(), kTimerHudDismiss, 1400, nullptr);
         }
+        m_dirty = true;
+    }
+    if (m_timerWheelDragCol >= 0) {
+        const int col = m_timerWheelDragCol;
+        m_timerWheelDragCol = -1;
+        m_timerWheelDragged = false;
+        const float snapped = std::round(m_animator.TimerWheelTarget(col));
+        m_animator.SetTimerWheelTarget(col, snapped, false);
+        m_timerService.SetSetupValue(col, static_cast<int>(std::lround(snapped)));
+        NormalizeTimerWheelValue(col);
         m_dirty = true;
     }
     if (m_pressedHit != HitId::None) {
@@ -3171,11 +3663,11 @@ void App::OnMouseWheel(int delta, bool isHorizontal, float dipX, float dipY) {
     }
 
     // Smart wheel routing: vertical wheel inside Settings card area scrolls settings smoothly;
-    // horizontal wheel / Shift+wheel / cursor over bottom dot strip switches horizontal pages.
-    const bool inBottomNavStrip = (dipY >= m_metrics.expandedHeight - 20.0f);
-    if (m_activePage == 0 && m_audioPickerOpen && !isHorizontal && !inBottomNavStrip) {
+    // horizontal wheel / Shift+wheel / cursor over top-left icon nav strip switches horizontal pages.
+    const bool inTopNavStrip = (dipY <= LayoutMetrics::kPagePadTop - 2.0f);
+    if (m_activePage == 0 && m_audioPickerOpen && !isHorizontal && !inTopNavStrip) {
         const float listViewportH = m_media.hasSession
-            ? std::max(1.0f, (m_metrics.expandedHeight - 28.0f) - 26.0f)
+            ? std::max(1.0f, m_metrics.PageContentHeight() - 26.0f)
             : (116.0f - 7.0f - 28.0f);
         const float maxScroll = ComputeAudioPickerMaxScrollY(m_audioDevices.size(), listViewportH);
         if (maxScroll > 0.5f) {
@@ -3186,11 +3678,11 @@ void App::OnMouseWheel(int delta, bool isHorizontal, float dipX, float dipY) {
             return;
         }
     }
-    if (m_activePage == 1 && !m_expandedScheduleIso.empty() && !isHorizontal && !inBottomNavStrip) {
+    if (m_activePage == 1 && !m_expandedScheduleIso.empty() && !isHorizontal && !inTopNavStrip) {
         const float maxScroll = ComputeScheduleExpandedMaxScrollY(
             static_cast<size_t>(std::max(0, m_expandedScheduleItemCount)), 100.0f);
         const float centerX = m_renderer.DipWidth() * 0.5f;
-        const float pageRight = centerX + m_metrics.ExpandedWidthForPage(1) * 0.5f - 18.0f;
+        const float pageRight = centerX + m_metrics.ExpandedWidthForPage(1) * 0.5f - LayoutMetrics::kPagePadX;
         if (maxScroll > 0.5f && dipX >= pageRight - 135.0f && dipX <= pageRight) {
             const float notches = static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA);
             m_scheduleScrollTarget = std::clamp(m_scheduleScrollTarget - notches * 24.5f, 0.0f, maxScroll);
@@ -3199,11 +3691,31 @@ void App::OnMouseWheel(int delta, bool isHorizontal, float dipX, float dipY) {
             return;
         }
     }
-    if (m_activePage == 2 && !isHorizontal && !inBottomNavStrip) {
+    if (m_activePage == 2 && !isHorizontal && !inTopNavStrip) {
         const float viewportH = 112.0f;
         const float maxScroll = ComputeRemindersMaxScrollY(m_activeReminders.size(), viewportH);
         const float centerX = m_renderer.DipWidth() * 0.5f;
-        const float pageLeft = centerX - m_metrics.ExpandedWidthForPage(2) * 0.5f + 18.0f;
+        const float pageW = m_metrics.ExpandedWidthForPage(2);
+        const float pageLeft = centerX - pageW * 0.5f + LayoutMetrics::kPagePadX;
+        const float pageRight = centerX + pageW * 0.5f - LayoutMetrics::kPagePadX;
+        const float tL = pageLeft + kTimerModuleLeftOffset;
+        const float tR = pageRight - 2.0f;
+        if (m_infoReminderId == 0 && !m_timerService.IsActive() && dipX >= tL && dipX <= tR) {
+            const float w = tR - tL;
+            const float c0W = w * kTimerCol0Frac;
+            const float c1W = w * kTimerCol1Frac;
+            int col = 2;
+            if (dipX < tL + c0W) col = 0;
+            else if (dipX < tL + c0W + c1W) col = 1;
+            const float rawNotches = static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA);
+            const float step = (std::fabs(rawNotches) >= 1.0f) ? std::round(rawNotches) : ((delta > 0) ? 1.0f : -1.0f);
+            const float nextTarget = std::round(m_animator.TimerWheelTarget(col)) - step;
+            m_animator.SetTimerWheelTarget(col, nextTarget, false);
+            m_timerService.SetSetupValue(col, static_cast<int>(std::lround(nextTarget)));
+            NormalizeTimerWheelValue(col);
+            m_dirty = true;
+            return;
+        }
         const bool inChecklist = (dipX >= pageLeft + 88.0f && dipX <= pageLeft + 296.0f);
         if (maxScroll > 0.5f && inChecklist) {
             const float notches = static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA);
@@ -3214,13 +3726,13 @@ void App::OnMouseWheel(int delta, bool isHorizontal, float dipX, float dipY) {
         }
     }
 
-    if (m_activePage == 3 && !isHorizontal && !inBottomNavStrip) {
+    if (m_activePage == 3 && !isHorizontal && !inTopNavStrip) {
         const float centerX = m_renderer.DipWidth() * 0.5f;
         const float pageW = m_metrics.ExpandedWidthForPage(3);
-        const float pageRight = centerX + pageW * 0.5f - 18.0f;
+        const float pageRight = centerX + pageW * 0.5f - LayoutMetrics::kPagePadX;
         const float notches = static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA);
         if (dipX >= pageRight - 165.0f) {
-            const float maxSY = ComputeClipboardMaxScrollY(m_drawer, m_metrics.expandedHeight - 28.0f - 24.0f);
+            const float maxSY = ComputeClipboardMaxScrollY(m_drawer, m_metrics.PageContentHeight() - 24.0f);
             if (maxSY > 0.5f) {
                 m_clipboardScrollTarget = std::clamp(m_clipboardScrollTarget - notches * 32.0f, 0.0f, maxSY);
                 m_animator.SetClipboardScrollY(m_clipboardScrollTarget, false);
@@ -3346,8 +3858,17 @@ void App::OnTimer(UINT_PTR timerId) {
 
     case kTimerClockMinute:
         ScheduleMinuteClockTimer();
-        if (m_state == NotchState::Expanded && m_activePage == 1) {
-            m_dirty = true;
+        {
+            const bool showingExpandedClock = (m_state == NotchState::Expanded && m_activePage == 1);
+            const bool showingIdleClock = (m_config.showIdleClock &&
+                                           m_state != NotchState::Expanded &&
+                                           m_transient == TransientMode::None &&
+                                           !HasCollapsedActivity() &&
+                                           !m_zorder.IsHiddenForFullscreen() &&
+                                           !(m_edgeDocked && m_animator.DockedMix() >= 0.995f));
+            if (showingExpandedClock || showingIdleClock) {
+                m_dirty = true;
+            }
         }
         break;
 
@@ -3355,6 +3876,35 @@ void App::OnTimer(UINT_PTR timerId) {
     case kTimerActivityBar:
         m_dirty = true;
         break;
+
+    case kTimerCountdown: {
+        const bool justFinished = m_timerService.Tick(GetTickCount64());
+        if (justFinished) {
+            m_timerFinishedActive = true;
+            if (m_edgeDocked) {
+                SetEdgeDocked(false, false);
+            }
+            if (!m_zorder.IsHiddenForFullscreen() && m_state == NotchState::Expanded &&
+                !m_editingReminder && !m_oleDragActive) {
+                TransitionTo(NotchState::Collapsed);
+            }
+            UpdateTransientMode();
+            SyncTimerVisualFlags();
+            SyncAmbientGlow();
+            m_dirty = true;
+        } else if (m_timerService.IsRunning()) {
+            const bool visibleOnTimer = (m_state == NotchState::Expanded && m_activePage == 2);
+            const bool visibleCollapsed = (m_state != NotchState::Expanded && m_transient == TransientMode::None &&
+                                           !(m_edgeDocked && m_animator.DockedMix() >= 0.995f));
+            if (!m_zorder.IsHiddenForFullscreen() && (visibleOnTimer || visibleCollapsed)) {
+                m_dirty = true;
+            } else {
+                // Re-arm one-shot sleep until exact expiry if timer is currently hidden
+                UpdateDynamicTimers();
+            }
+        }
+        break;
+    }
 
     case kTimerTrimMemory:
         if (hwnd) KillTimer(hwnd, kTimerTrimMemory);
@@ -3481,6 +4031,14 @@ void App::OnTimer(UINT_PTR timerId) {
         if (hwnd) KillTimer(hwnd, kTimerDrawerClearConfirm);
         if (m_drawerConfirmClearArmed) {
             m_drawerConfirmClearArmed = false;
+            m_dirty = true;
+        }
+        break;
+
+    case kTimerClipClearConfirm:
+        if (hwnd) KillTimer(hwnd, kTimerClipClearConfirm);
+        if (m_clipConfirmClearArmed) {
+            m_clipConfirmClearArmed = false;
             m_dirty = true;
         }
         break;

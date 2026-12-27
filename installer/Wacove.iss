@@ -3,7 +3,7 @@
 ; Windows Kernel Band 2 (uiAccess=true / ZBID_UIACCESS) out-of-the-box on any Windows 10/11 x64 PC.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.2.2"
 #endif
 
 #ifndef StageDir

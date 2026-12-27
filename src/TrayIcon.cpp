@@ -15,7 +15,6 @@ namespace {
 constexpr UINT kWmTrayCallback = WM_APP + 101;
 constexpr UINT kTrayIconId = 1;
 
-constexpr UINT kCmdToggleExpand = 1001;
 constexpr UINT kCmdAutoStart = 1002;
 constexpr UINT kCmdOpenConfig = 1003;
 constexpr UINT kCmdOpenLogDir = 1004;
@@ -199,19 +198,15 @@ void TrayIcon::ShowContextMenu(POINT screenPt) {
         return;
     }
 
-    const bool expanded = m_callbacks.isExpanded ? m_callbacks.isExpanded() : false;
     AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, kCmdVersionInfo, L"Wacove v" WACOVE_VERSION_WSTR);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdOpenSettings, L"偏好设置…");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdToggleExpand, expanded ? L"收起刘海" : L"展开刘海");
-
     UINT autoFlags = MF_STRING | (IsAutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED);
     AppendMenuW(menu, autoFlags, kCmdAutoStart, L"开机自启");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdOpenAppDir, L"打开程序所在文件夹");
-    AppendMenuW(menu, MF_STRING, kCmdOpenConfig, L"打开配置文件");
-    AppendMenuW(menu, MF_STRING, kCmdOpenLogDir, L"打开日志目录");
+    AppendMenuW(menu, MF_STRING, kCmdOpenAppDir, L"打开安装文件夹");
+    AppendMenuW(menu, MF_STRING, kCmdOpenConfig, L"打开配置文件夹");
+    AppendMenuW(menu, MF_STRING, kCmdOpenLogDir, L"打开日志文件夹");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdRestart, L"重新启动");
     AppendMenuW(menu, MF_STRING, kCmdExit, L"退出 Wacove");
@@ -241,11 +236,6 @@ void TrayIcon::ShowContextMenu(POINT screenPt) {
             m_callbacks.onOpenSettings();
         }
         break;
-    case kCmdToggleExpand:
-        if (m_callbacks.onToggleExpand) {
-            m_callbacks.onToggleExpand();
-        }
-        break;
     case kCmdAutoStart:
         ToggleAutoStart();
         if (m_callbacks.onAutoStartChanged) {
@@ -256,7 +246,7 @@ void TrayIcon::ShowContextMenu(POINT screenPt) {
         OpenAppDirectory();
         break;
     case kCmdOpenConfig:
-        OpenConfigFile();
+        OpenConfigDirectory();
         break;
     case kCmdOpenLogDir:
         OpenLogDirectory();
@@ -359,10 +349,11 @@ void TrayIcon::OpenAppDirectory() {
     }
 }
 
-void TrayIcon::OpenConfigFile() {
+void TrayIcon::OpenConfigDirectory() {
     Config::EnsureDefaultFileExists();
-    std::wstring path = Config::ConfigFilePath();
-    ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    const std::wstring cfgFile = Config::ConfigFilePath();
+    const std::wstring args = L"/select,\"" + cfgFile + L"\"";
+    ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
 }
 
 void TrayIcon::OpenLogDirectory() {

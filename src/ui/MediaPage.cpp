@@ -364,6 +364,166 @@ void DrawIosSkipIcon(
     }
 }
 
+void AddSpeechBubblePath(
+    ID2D1GeometrySink* sink,
+    float l,
+    float t,
+    float r,
+    float b,
+    float rad,
+    bool tailOnLeft
+) {
+    sink->BeginFigure(D2D1::Point2F(l + rad, t), D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine(D2D1::Point2F(r - rad, t));
+    sink->AddArc(D2D1::ArcSegment(
+        D2D1::Point2F(r, t + rad), D2D1::SizeF(rad, rad), 0.0f,
+        D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+    sink->AddLine(D2D1::Point2F(r, b - rad));
+    sink->AddArc(D2D1::ArcSegment(
+        D2D1::Point2F(r - rad, b), D2D1::SizeF(rad, rad), 0.0f,
+        D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+
+    if (!tailOnLeft) {
+        // Right bubble curved speech tail pointing down-right (1:1 Apple Translate)
+        sink->AddLine(D2D1::Point2F(r - 3.0f, b));
+        sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
+            D2D1::Point2F(r - 2.3f, b + 2.4f),
+            D2D1::Point2F(r - 1.9f, b + 2.9f)));
+        sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
+            D2D1::Point2F(r - 3.8f, b + 2.6f),
+            D2D1::Point2F(r - 6.0f, b)));
+    } else {
+        // Left bubble curved speech tail pointing down-left (1:1 Apple Translate)
+        sink->AddLine(D2D1::Point2F(l + 6.0f, b));
+        sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
+            D2D1::Point2F(l + 3.8f, b + 2.6f),
+            D2D1::Point2F(l + 1.9f, b + 2.9f)));
+        sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
+            D2D1::Point2F(l + 2.3f, b + 2.4f),
+            D2D1::Point2F(l + 3.0f, b)));
+    }
+
+    sink->AddLine(D2D1::Point2F(l + rad, b));
+    sink->AddArc(D2D1::ArcSegment(
+        D2D1::Point2F(l, b - rad), D2D1::SizeF(rad, rad), 0.0f,
+        D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+    sink->AddLine(D2D1::Point2F(l, t + rad));
+    sink->AddArc(D2D1::ArcSegment(
+        D2D1::Point2F(l + rad, t), D2D1::SizeF(rad, rad), 0.0f,
+        D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+}
+
+// 1:1 Direct2D boolean vector replica of Apple SF Symbols `translate` (Image 1):
+// hollow left bubble with "A" + foreground solid right bubble with punched-out "文"
+// and a crisp separation cutout between them so both states render seamlessly on any backdrop.
+void DrawIosTranslateIcon(
+    ID2D1Factory1* factory,
+    ID2D1DeviceContext* dc,
+    ID2D1StrokeStyle* roundCap,
+    float cx,
+    float cy,
+    float scale,
+    ID2D1Brush* brush
+) {
+    if (!factory || !dc || !brush) return;
+    constexpr float kTol = 0.02f;
+
+    auto makeBubble = [&](float l, float t, float r, float b, float rad, bool tailOnLeft) -> Microsoft::WRL::ComPtr<ID2D1PathGeometry> {
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> g;
+        Microsoft::WRL::ComPtr<ID2D1GeometrySink> s;
+        if (FAILED(factory->CreatePathGeometry(&g)) || FAILED(g->Open(&s))) return nullptr;
+        s->SetFillMode(D2D1_FILL_MODE_WINDING);
+        AddSpeechBubblePath(s.Get(), l, t, r, b, rad, tailOnLeft);
+        return SUCCEEDED(s->Close()) ? g : nullptr;
+    };
+
+    auto combine = [&](ID2D1Geometry* a, ID2D1Geometry* b, D2D1_COMBINE_MODE mode) -> Microsoft::WRL::ComPtr<ID2D1PathGeometry> {
+        if (!a || !b) return nullptr;
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> out;
+        Microsoft::WRL::ComPtr<ID2D1GeometrySink> s;
+        if (FAILED(factory->CreatePathGeometry(&out)) || FAILED(out->Open(&s))) return nullptr;
+        const HRESULT hr = a->CombineWithGeometry(b, mode, nullptr, kTol, s.Get());
+        return (SUCCEEDED(hr) && SUCCEEDED(s->Close())) ? out : nullptr;
+    };
+
+    auto widen = [&](ID2D1Geometry* g, float w) -> Microsoft::WRL::ComPtr<ID2D1PathGeometry> {
+        if (!g) return nullptr;
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> out;
+        Microsoft::WRL::ComPtr<ID2D1GeometrySink> s;
+        if (FAILED(factory->CreatePathGeometry(&out)) || FAILED(out->Open(&s))) return nullptr;
+        s->SetFillMode(D2D1_FILL_MODE_WINDING);
+        const HRESULT hr = g->Widen(w, roundCap, nullptr, kTol, s.Get());
+        return (SUCCEEDED(hr) && SUCCEEDED(s->Close())) ? out : nullptr;
+    };
+
+    // Normalized coordinates centered at (0, 0), spanning ~[-10.4..+10.4] x [-8.4..+10.4]
+    auto leftBubble = makeBubble(-10.0f, -8.2f, 2.4f, 0.9f, 2.5f, true);
+    auto rightBubble = makeBubble(-2.1f, -2.0f, 10.3f, 7.1f, 2.5f, false);
+    if (!leftBubble || !rightBubble) return;
+
+    // 1. Hollow left bubble outline, cleanly sliced where foreground right bubble + gap overlaps
+    auto leftOutline = widen(leftBubble.Get(), 1.65f);
+    auto rightGap = combine(rightBubble.Get(), widen(rightBubble.Get(), 2.5f).Get(), D2D1_COMBINE_MODE_UNION);
+    auto leftTrimmed = combine(leftOutline.Get(), rightGap.Get(), D2D1_COMBINE_MODE_EXCLUDE);
+
+    // 2. Bold vector "A" centered inside left bubble (-4.1, -3.6)
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> glyphAPath;
+    Microsoft::WRL::ComPtr<ID2D1GeometrySink> aSink;
+    if (SUCCEEDED(factory->CreatePathGeometry(&glyphAPath)) && SUCCEEDED(glyphAPath->Open(&aSink))) {
+        aSink->BeginFigure(D2D1::Point2F(-6.0f, -1.6f), D2D1_FIGURE_BEGIN_HOLLOW);
+        aSink->AddLine(D2D1::Point2F(-4.15f, -5.85f));
+        aSink->AddLine(D2D1::Point2F(-2.3f, -1.6f));
+        aSink->EndFigure(D2D1_FIGURE_END_OPEN);
+        aSink->BeginFigure(D2D1::Point2F(-5.35f, -2.95f), D2D1_FIGURE_BEGIN_HOLLOW);
+        aSink->AddLine(D2D1::Point2F(-2.95f, -2.95f));
+        aSink->EndFigure(D2D1_FIGURE_END_OPEN);
+        aSink->Close();
+    }
+    auto glyphA = combine(widen(glyphAPath.Get(), 1.38f).Get(), rightGap.Get(), D2D1_COMBINE_MODE_EXCLUDE);
+
+    // 3. Vector "文" punched transparently through the solid foreground right bubble (+4.1, +2.55)
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> wenPath;
+    Microsoft::WRL::ComPtr<ID2D1GeometrySink> wSink;
+    if (SUCCEEDED(factory->CreatePathGeometry(&wenPath)) && SUCCEEDED(wenPath->Open(&wSink))) {
+        // Top vertical dot
+        wSink->BeginFigure(D2D1::Point2F(4.1f, -0.45f), D2D1_FIGURE_BEGIN_HOLLOW);
+        wSink->AddLine(D2D1::Point2F(4.1f, 0.70f));
+        wSink->EndFigure(D2D1_FIGURE_END_OPEN);
+        // Horizontal bar
+        wSink->BeginFigure(D2D1::Point2F(1.45f, 0.85f), D2D1_FIGURE_BEGIN_HOLLOW);
+        wSink->AddLine(D2D1::Point2F(6.75f, 0.85f));
+        wSink->EndFigure(D2D1_FIGURE_END_OPEN);
+        // Left sweep stroke (pie)
+        wSink->BeginFigure(D2D1::Point2F(5.75f, 0.95f), D2D1_FIGURE_BEGIN_HOLLOW);
+        wSink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
+            D2D1::Point2F(4.55f, 3.85f),
+            D2D1::Point2F(1.65f, 5.15f)));
+        wSink->EndFigure(D2D1_FIGURE_END_OPEN);
+        // Right sweep stroke (na)
+        wSink->BeginFigure(D2D1::Point2F(2.45f, 0.95f), D2D1_FIGURE_BEGIN_HOLLOW);
+        wSink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
+            D2D1::Point2F(3.65f, 3.85f),
+            D2D1::Point2F(6.55f, 5.15f)));
+        wSink->EndFigure(D2D1_FIGURE_END_OPEN);
+        wSink->Close();
+    }
+    auto wenCut = widen(wenPath.Get(), 1.32f);
+    auto rightCarved = combine(rightBubble.Get(), wenCut.Get(), D2D1_COMBINE_MODE_EXCLUDE);
+
+    D2D1_MATRIX_3X2_F saved{};
+    dc->GetTransform(&saved);
+    dc->SetTransform(
+        D2D1::Matrix3x2F::Scale(scale, scale) *
+        D2D1::Matrix3x2F::Translation(cx, cy) *
+        saved
+    );
+    if (leftTrimmed) dc->FillGeometry(leftTrimmed.Get(), brush);
+    if (glyphA) dc->FillGeometry(glyphA.Get(), brush);
+    if (rightCarved) dc->FillGeometry(rightCarved.Get(), brush);
+    dc->SetTransform(saved);
+}
+
 // Crisp 1:1 Apple SF Symbols airplayaudio icon:
 // 3 concentric open-bottom arcs + centered solid rounded-base upward triangle.
 void DrawIosAirPlayIcon(
@@ -1214,9 +1374,9 @@ void DrawMediaPage(
     if (ctrlVis > 0.008f) {
         const float ctrlCenterX = LerpF((idleCtrlL + idlePlayerRight) * 0.5f, x + activeLeftW * 0.5f, mPos);
         const float ctrlCenterY = LerpF(y + 58.0f, y + 103.0f, mPos);
-        const float btnSpacing = LerpF(52.0f, 54.0f, mPos);
-        const float baseScale = LerpF(0.96f, 1.00f, mPos);
-        const float hitRadius = 19.0f;
+        const float btnSpacing = LerpF(52.0f, 44.0f, mPos);
+        const float baseScale = LerpF(0.96f, 0.96f, mPos);
+        const float hitRadius = 17.0f;
 
         struct CtrlSpec {
             HitId id;
@@ -1397,7 +1557,7 @@ void DrawMediaPage(
             dc->DrawTextW(
                 albumText.c_str(), static_cast<UINT32>(albumText.size()),
                 fonts.albumTitle.Get(),
-                D2D1::RectF(rightLeft, midY - 24.0f, rightRight - 28.0f, midY + 2.0f),
+                D2D1::RectF(rightLeft, midY - 24.0f, rightRight, midY + 2.0f),
                 renderer.Brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.90f)).Get(),
                 D2D1_DRAW_TEXT_OPTIONS_CLIP
             );
@@ -1438,12 +1598,12 @@ void DrawMediaPage(
             savedP
         );
 
-        // Header: "音频输出" aligned top-left (leaving room for the stationary AirPlay button)
+        // Header: "音频输出" aligned top-left (in active mode AirPlay sits above in the top bar)
         if (IDWriteTextFormat* hdrFmt = renderer.GetWidgetTextFormat(fonts.textFamily, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.2f)) {
             hdrFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             dc->DrawTextW(
                 L"音频输出", 4, hdrFmt,
-                D2D1::RectF(pickerLeft + 2.0f, pickerTop, pickerRight - 34.0f, pickerTop + pickerHeaderH - 2.0f),
+                D2D1::RectF(pickerLeft + 2.0f, pickerTop, pickerRight - LerpF(34.0f, 2.0f, mPos), pickerTop + pickerHeaderH - 2.0f),
                 renderer.Brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.52f * pickerAlpha)).Get(),
                 D2D1_DRAW_TEXT_OPTIONS_CLIP
             );
@@ -1547,16 +1707,19 @@ void DrawMediaPage(
         dc->SetTransform(savedP);
     }
 
-    // 8. Top-right AirPlay circular button (stays strictly stationary when clicked):
-    //    Idle -> sits cleanly at top-right of the golden-ratio left player card;
-    //    Active -> sits cleanly at top-right corner of the notch.
+    // 8. Flank controls (symmetric 5-slot active transport bar, zero top-right crowding):
+    //    Active -> [A/文 Translate]  [Prev]  [Play/Pause]  [Next]  [AirPlay]
+    //              NO circular mask when inactive; mask appears cleanly when toggled ON!
+    //    Idle   -> AirPlay stays cleanly at top-right of the left player card; Translate is hidden.
     {
+        const float ctrlCenterY = y + 103.0f;
         const float airPosT = mPos;
-        const float btnR = LerpF(14.0f, 12.5f, airPosT);
-        const float btnCx = LerpF(idlePlayerRight - 14.0f, contentRect.right - 12.5f, airPosT);
-        const float btnCy = LerpF(y + 21.0f, contentRect.top + 12.5f, airPosT);
+        constexpr float kFlankR = 12.5f;
+        const float btnR = LerpF(14.0f, kFlankR, airPosT);
+        const float btnCx = LerpF(idlePlayerRight - 14.0f, activeLeftRight - kFlankR, airPosT);
+        const float btnCy = LerpF(y + 21.0f, ctrlCenterY, airPosT);
         const bool btnHovered = (state.hoveredHit == HitId::MediaAirPlay);
-        const float hitR = btnR + 3.0f;
+        const float hitR = btnR + 2.5f;
 
         outHits.push_back(HitTarget{
             HitId::MediaAirPlay,
@@ -1574,34 +1737,84 @@ void DrawMediaPage(
             );
         }
 
-        // Opaque dark backing in active mode prevents scrolling lyric glyphs bleeding through the button
-        if (airPosT > 0.05f) {
+        // Idle mode keeps subtle resting circle; active mode shows NO circular mask until clicked/open!
+        const float restMaskA = LerpF(btnHovered ? 0.25f : 0.16f, 0.0f, airPosT);
+        const float maskA = LerpF(restMaskA, 0.96f, picker);
+        if (maskA > 0.005f) {
+            const D2D1_COLOR_F bgCol = D2D1::ColorF(
+                LerpF(1.0f, 10.0f / 255.0f, picker),
+                LerpF(1.0f, 132.0f / 255.0f, picker),
+                LerpF(1.0f, 1.0f, picker),
+                maskA
+            );
             dc->FillEllipse(
-                D2D1::Ellipse(D2D1::Point2F(btnCx, btnCy), btnR + 0.5f, btnR + 0.5f),
-                renderer.Brush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.58f * airPosT * (1.0f - 0.5f * picker))).Get()
+                D2D1::Ellipse(D2D1::Point2F(btnCx, btnCy), btnR, btnR),
+                renderer.Brush(bgCol).Get()
             );
         }
 
-        // Smooth blend: translucent glass -> solid iOS Blue (#0A84FF) when audio picker is open
-        const float glassA = btnHovered ? 0.25f : 0.16f;
-        const D2D1_COLOR_F bgCol = D2D1::ColorF(
-            LerpF(1.0f, 10.0f / 255.0f, picker),
-            LerpF(1.0f, 132.0f / 255.0f, picker),
-            LerpF(1.0f, 1.0f, picker),
-            LerpF(glassA, 0.96f, picker)
-        );
-        dc->FillEllipse(
-            D2D1::Ellipse(D2D1::Point2F(btnCx, btnCy), btnR, btnR),
-            renderer.Brush(bgCol).Get()
-        );
-
+        const float airIconA = (picker > 0.1f || btnHovered)
+            ? 1.0f
+            : LerpF(0.94f, 0.72f, airPosT);
         DrawIosAirPlayIcon(
             factory, dc, roundCap, btnCx, btnCy,
-            btnR / 16.5f * 1.06f,
-            renderer.Brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, btnHovered || picker > 0.1f ? 1.0f : 0.94f)).Get()
+            LerpF(14.0f / 16.5f * 1.06f, 0.90f, airPosT),
+            renderer.Brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, airIconA)).Get()
         );
 
         dc->SetTransform(savedBtn);
+
+        // Left flank: 1:1 Apple Translate (A/文) icon shown when track has translations
+        const bool hasTrans = hasMedia &&
+                              state.lyrics &&
+                              state.lyrics->status == LyricsStatus::Ready &&
+                              state.lyrics->hasTranslation;
+        const float transAlpha = hasTrans ? SmoothstepF(0.45f, 0.94f, morph) : 0.0f;
+        if (transAlpha > 0.01f) {
+            const float transCx = x + kFlankR;
+            const float transCy = ctrlCenterY;
+            const bool transHovered = (state.hoveredHit == HitId::MediaToggleTrans);
+            const bool transPressed = (state.pressedHit == HitId::MediaToggleTrans);
+            const bool transOn = state.showTranslation;
+            const float tScale = transPressed ? 0.90f : (transHovered ? 1.07f : 1.0f);
+
+            if (transAlpha > 0.5f) {
+                outHits.push_back(HitTarget{
+                    HitId::MediaToggleTrans,
+                    D2D1::RectF(transCx - hitR, transCy - hitR, transCx + hitR, transCy + hitR),
+                    true,
+                    -1
+                });
+            }
+
+            D2D1_MATRIX_3X2_F savedTrans{};
+            dc->GetTransform(&savedTrans);
+            if (std::fabs(tScale - 1.0f) > 0.001f) {
+                dc->SetTransform(
+                    D2D1::Matrix3x2F::Scale(tScale, tScale, D2D1::Point2F(transCx, transCy)) * savedTrans
+                );
+            }
+
+            // Strictly no circular mask when OFF; crisp circular Apple disc (Image 1) when ON
+            if (transOn) {
+                dc->FillEllipse(
+                    D2D1::Ellipse(D2D1::Point2F(transCx, transCy), kFlankR, kFlankR),
+                    renderer.Brush(D2D1::ColorF(0.92f, 0.92f, 0.94f, (transHovered ? 0.98f : 0.90f) * transAlpha)).Get()
+                );
+            }
+
+            const D2D1_COLOR_F glyphCol = transOn
+                ? D2D1::ColorF(0.09f, 0.09f, 0.11f, 0.96f * transAlpha)
+                : D2D1::ColorF(1.0f, 1.0f, 1.0f, (transHovered ? 0.96f : 0.68f) * transAlpha);
+            DrawIosTranslateIcon(
+                factory, dc, roundCap,
+                transCx, transCy - 0.55f,
+                transOn ? 0.72f : 0.78f,
+                renderer.Brush(glyphCol).Get()
+            );
+
+            dc->SetTransform(savedTrans);
+        }
     }
 }
 

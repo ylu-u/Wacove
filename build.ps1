@@ -1,5 +1,6 @@
 ﻿param(
     [switch]$UIAccess,
+    [switch]$NoUIAccess,
     [switch]$Clean,
     [string]$BuildDir = "build"
 )
@@ -26,10 +27,10 @@ if ($Clean -and (Test-Path $BuildDir)) {
 }
 
 $extra = ""
-if ($UIAccess) {
-    $extra = "-DWACOVE_UIACCESS=ON"
-} else {
+if ($NoUIAccess) {
     $extra = "-DWACOVE_UIACCESS=OFF"
+} else {
+    $extra = "-DWACOVE_UIACCESS=ON"
 }
 
 $needConfigure = $Clean -or -not (Test-Path (Join-Path $BuildDir "build.ninja"))

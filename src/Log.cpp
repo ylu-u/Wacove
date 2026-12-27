@@ -16,20 +16,61 @@ bool g_verbose = false;
 std::wstring g_logDir;
 std::wstring g_logPath;
 constexpr ULONGLONG kMaxLogSize = 1024ull * 1024ull; // 1 MB
+void MoveLegacyLogItem(const std::wstring& src, const std::wstring& dst) {
+    if (GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    if (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    MoveFileExW(src.c_str(), dst.c_str(), 0);
+}
+
+void MigrateLegacyCrashDir(const std::wstring& srcDir, const std::wstring& dstDir) {
+    const DWORD attr = GetFileAttributesW(srcDir.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return;
+    }
+    CreateDirectoryW(dstDir.c_str(), nullptr);
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW((srcDir + L"\\*").c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        RemoveDirectoryW(srcDir.c_str());
+        return;
+    }
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+            continue;
+        }
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            MoveLegacyLogItem(srcDir + L"\\" + fd.cFileName, dstDir + L"\\" + fd.cFileName);
+        }
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+    RemoveDirectoryW(srcDir.c_str());
+}
+
 } // namespace
 
 std::wstring Log::LogDirectory() {
     if (!g_logDir.empty()) {
         return g_logDir;
     }
+    std::wstring rootDir = L".";
     PWSTR localAppData = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData)) && localAppData) {
-        g_logDir = std::wstring(localAppData) + L"\\Wacove";
+        rootDir = std::wstring(localAppData) + L"\\Wacove";
         CoTaskMemFree(localAppData);
-    } else {
-        g_logDir = L".";
     }
+    CreateDirectoryW(rootDir.c_str(), nullptr);
+    g_logDir = rootDir + L"\\logs";
     CreateDirectoryW(g_logDir.c_str(), nullptr);
+
+    // One-time move of legacy root-level logs and crash dumps into LocalAppData\Wacove\logs
+    MoveLegacyLogItem(rootDir + L"\\wacove.log", g_logDir + L"\\wacove.log");
+    MoveLegacyLogItem(rootDir + L"\\wacove.log.1", g_logDir + L"\\wacove.log.1");
+    MigrateLegacyCrashDir(rootDir + L"\\crash", g_logDir + L"\\crash");
+
     g_logPath = g_logDir + L"\\wacove.log";
     return g_logDir;
 }

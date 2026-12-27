@@ -9,6 +9,7 @@
 #include "ReminderService.h"
 #include "Renderer.h"
 #include "SystemHudService.h"
+#include "TimerService.h"
 #include "WeatherService.h"
 #include "ui/LyricsRenderer.h"
 
@@ -30,6 +31,7 @@ enum class HitId {
     MediaPlayPause,
     MediaNext,
     MediaAirPlay,
+    MediaToggleTrans,
     AudioDeviceItem,
     BatteryRingItem,
     ReminderCheck,
@@ -42,6 +44,15 @@ enum class HitId {
     ReminderDateClear,
     ReminderDelete,
     ReminderNewRow,
+    TimerWheelHour,
+    TimerWheelMin,
+    TimerWheelSec,
+    TimerCancel,
+    TimerStartPause,
+    TimerAlertRestart,
+    TimerAlertClose,
+    TimerIdleRing,
+    TimerOrb,
     CalendarDay,
     ScheduleGroupExpand,
     ScheduleGroupCollapse,
@@ -52,6 +63,7 @@ enum class HitId {
     DrawerRemoveFile,
     DrawerOpenFolder,
     DrawerClearAll,
+    ClipboardClearAll,
     ClipboardLiveCard,
     ClipboardLivePin,
     ClipboardPinnedCard,
@@ -63,6 +75,8 @@ struct ClipCardVisualAnim {
     float settleY = 0.0f;      // -1.8f floating live -> +impulse -> 0.0f grounded
     float pinBtnScale = 1.0f;  // circular pin button elastic pop
     float hoverMix = 0.0f;     // stacked card pop-out spring
+    float offsetY = 0.0f;      // FLIP vertical flight delta when pinning/unpinning across sections
+    float floatLift = 0.0f;    // 0 -> 1 -> 0 elevated pop while flying up into Pinned section
 };
 
 struct HitTarget {
@@ -147,6 +161,7 @@ struct UiRenderState {
     const DrawerSnapshot* drawer = nullptr;
     std::function<ID2D1Bitmap1*(uint64_t, const uint8_t*, uint32_t, uint32_t)> resolveDrawerBitmap;
     std::function<float(uint64_t)> getDrawerCardHover;
+    std::function<void(uint64_t, float)> onClipCardLayout;
     std::function<struct ClipCardVisualAnim(uint64_t, bool)> getClipCardAnim;
     float dropHighlightMix = 0.0f;
     float drawerDropPulse = 1.0f;
@@ -154,7 +169,17 @@ struct UiRenderState {
     float clipboardScrollY = 0.0f;
     bool clipboardSyncEnabled = true;
     bool drawerConfirmClearArmed = false;
+    bool clipConfirmClearArmed = false;
     uint64_t copiedClipFeedbackId = 0;
+
+    // Countdown Timer (Page 2 right module + collapsed ring/orb + alert banner)
+    TimerState timerState = TimerState::Idle;
+    uint64_t timerRemainingMs = 0;
+    uint64_t timerSetupTotalMs = 0;
+    float timerRemainingFrac = 0.0f;
+    float timerWheelPos[3] = { 0.0f, 10.0f, 0.0f };
+    bool showIdleClock = true;
+    float timerOrbHover = 0.0f;
 };
 
 // Shared typography helper for drawing text with tabular figures when needed
@@ -168,7 +193,7 @@ void DrawTextWithTypography(
     ID2D1Brush* brush
 );
 
-void DrawPageIndicator(
+void DrawTopPageTabs(
     Renderer& renderer,
     const D2D1_RECT_F& expRect,
     const UiRenderState& state,
@@ -223,6 +248,12 @@ void DrawDrawerPage(
     std::vector<HitTarget>& outHits
 );
 
+// Single source of truth for the compact right-side Timer module on Page 2
+inline constexpr float kTimerModuleLeftOffset = 304.0f;
+inline constexpr float kTimerWheelBottomInset = 35.5f;
+inline constexpr float kTimerCol0Frac = 0.34f;
+inline constexpr float kTimerCol1Frac = 0.39f;
+
 float ComputeRemindersMaxScrollY(size_t activeItemCount, float viewportH);
 
 void DrawRemindersPage(
@@ -233,11 +264,47 @@ void DrawRemindersPage(
     D2D1_POINT_2F* outCaretDip = nullptr
 );
 
+void DrawIosTimerRing(
+    Renderer& renderer,
+    float cx,
+    float cy,
+    float radius,
+    float strokeW,
+    float remainingFraction,
+    bool paused,
+    float alpha
+);
+
+void DrawTimerAlertBanner(
+    Renderer& renderer,
+    const D2D1_RECT_F& shapeRect,
+    const UiRenderState& state,
+    float alpha,
+    std::vector<HitTarget>& outHits
+);
+
+void DrawTimerSatelliteOrb(
+    Renderer& renderer,
+    const NotchGeometryParams& shape,
+    float rawOrbMix,
+    const UiRenderState& state,
+    float alpha,
+    std::vector<HitTarget>& outHits
+);
+
 void DrawCollapsedActivity(
     Renderer& renderer,
     const D2D1_RECT_F& shapeRect,
     const UiRenderState& state,
     float alpha
+);
+
+void DrawCollapsedIdleClock(
+    Renderer& renderer,
+    const D2D1_RECT_F& shapeRect,
+    const UiRenderState& state,
+    float alpha,
+    std::vector<HitTarget>& outHits
 );
 
 void DrawHudOverlay(

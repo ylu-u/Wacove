@@ -219,15 +219,15 @@ try {
     Write-Host "  Inno Setup: $iscc"
 
     Write-Host ""
-    Write-Host "[1/4] Building Release UIAccess binary in build-uiaccess\..."
-    $buildArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $repoRoot "build.ps1"), "-UIAccess", "-BuildDir", "build-uiaccess")
+    Write-Host "[1/4] Building Release UIAccess binary in build\..."
+    $buildArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $repoRoot "build.ps1"), "-UIAccess", "-BuildDir", "build")
     if (-not $SkipClean) { $buildArgs += "-Clean" }
     & powershell.exe @buildArgs
     if ($LASTEXITCODE -ne 0) {
         throw "UIAccess build failed with exit code $LASTEXITCODE."
     }
 
-    $builtExe = Join-Path $repoRoot "build-uiaccess\Wacove.exe"
+    $builtExe = Join-Path $repoRoot "build\Wacove.exe"
     if (-not (Test-Path $builtExe)) {
         throw "Built binary not found: $builtExe"
     }
@@ -241,7 +241,7 @@ try {
     $stagedExe = Join-Path $stageDir "Wacove.exe"
     $stagedHelper = Join-Path $stageDir "WacoveDropHelper.exe"
     $stagedCer = Join-Path $stageDir "WacoveLocal.cer"
-    $builtHelper = Join-Path $repoRoot "build-uiaccess\WacoveDropHelper.exe"
+    $builtHelper = Join-Path $repoRoot "build\WacoveDropHelper.exe"
     Copy-Item -Path $builtExe -Destination $stagedExe -Force
     Invoke-SignHelper -ExePath $stagedExe -CerOutPath $stagedCer
     if (Test-Path $builtHelper) {

@@ -71,10 +71,8 @@ struct DrawerSnapshot {
     std::wstring drawerDir;
     std::wstring pinDir;
     std::vector<DrawerFileItem> files;
-    ClipboardEntry liveClip;
+    std::vector<ClipboardEntry> historyClips; // newest first, in-memory only (this boot session)
     std::vector<ClipboardEntry> pinnedClips;
-    bool liveIsAlreadyPinned = false;
-    uint64_t liveMatchedPinnedId = 0;
 };
 
 struct DrawerDropCallbacks {
@@ -113,9 +111,10 @@ public:
     bool RemoveDrawerFile(uint64_t id);
     int ClearAllDrawerFiles();
 
-    bool PinLiveClipboard();
+    bool PinClipboardItem(uint64_t id);
     bool UnpinClipboardItem(uint64_t id);
     int ClearAllPinnedClips();
+    int ClearAllClipboard();
     bool CopyClipboardItemToSystem(HWND hwnd, uint64_t id);
 
     bool StartFileDragOut(const std::vector<std::wstring>& paths);
@@ -125,6 +124,7 @@ public:
     DrawerSnapshot GetSnapshot() const;
 
     static const wchar_t* TimeGroupLabel(DrawerTimeGroup g);
+    static DrawerTimeGroup ClassifyTimeGroup(uint64_t fileTimeTicks, const SYSTEMTIME& localNow);
 
 private:
     class DropTargetImpl;
@@ -137,10 +137,23 @@ private:
         uint32_t h = 0;
     };
 
+    struct RawPngSlot {
+        uint64_t id = 0;
+        std::vector<uint8_t> bytes;
+    };
+
     void EnsureDirectoriesExistLocked();
     void RestartWatcherThread();
     void StopWatcherThread();
+    void StartWinHistoryImport();
+    void StopWinHistoryImport();
     void WatcherLoop(HANDLE stopEvent, std::wstring drawerDir, std::wstring pinDir);
+
+    void UpsertHistoryClipLocked(ClipboardEntry entry, std::vector<uint8_t> rawPng, bool fromLiveEvent);
+    void StoreHistoryRawPngLocked(uint64_t id, std::vector<uint8_t> rawPng);
+    bool FindHistoryRawPngLocked(uint64_t id, std::vector<uint8_t>& outPng) const;
+    void EraseHistoryRawPngLocked(uint64_t id);
+    void TrimHistoryClipsLocked();
 
     void ScanDrawerDirectoryLocked();
     void ScanPinDirectoryLocked();
@@ -149,7 +162,6 @@ private:
     void LoadClipThumbFromFile(ClipboardEntry& entry, const std::wstring& path);
     static bool IsImageExt(const std::wstring& extLower);
     static bool IsTextExt(const std::wstring& extLower);
-    static DrawerTimeGroup ClassifyTimeGroup(uint64_t fileTimeTicks, const SYSTEMTIME& localNow);
 
     bool SavePngBytesToFile(const uint8_t* data, size_t size, const std::wstring& destPath);
     bool DecodeMemoryImageToThumb(const uint8_t* data, size_t size, std::shared_ptr<std::vector<uint8_t>>& outPx, uint32_t& outW, uint32_t& outH);
@@ -167,17 +179,23 @@ private:
 
     std::atomic<bool> m_selfDragActive{ false };
     std::atomic<uint32_t> m_lastSelfClipSeq{ 0 };
+    std::atomic<uint32_t> m_lastSyncedClipSeq{ 0 };
     std::atomic<uint64_t> m_nextImgVersion{ 1 };
+    std::atomic<bool> m_winHistStop{ false };
     bool m_clipboardSync = true;
+    bool m_winHistStarted = false;
 
     mutable std::mutex m_mutex;
     std::wstring m_drawerDir;
     std::wstring m_pinDir;
     std::vector<DrawerFileItem> m_files;
-    ClipboardEntry m_liveClip;
+    std::vector<ClipboardEntry> m_historyClips;
+    std::vector<RawPngSlot> m_historyRawPngs;
+    size_t m_historyRawPngBytesTotal = 0;
     std::vector<ClipboardEntry> m_pinnedClips;
     uint64_t m_version = 1;
     uint64_t m_nextStableId = 1000;
+    uint64_t m_nextHistoryId = 1;
     uint64_t m_lastPinnedLiveImgVer = 0;
     uint64_t m_lastPinnedImgContentKey = 0;
     std::wstring m_lastPinnedImgPathLower;
@@ -186,6 +204,7 @@ private:
 
     HANDLE m_watchStopEvent = nullptr;
     std::thread m_watchThread;
+    std::thread m_winHistThread;
 };
 
 } // namespace yland

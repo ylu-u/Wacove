@@ -43,7 +43,7 @@ private:
     static bool IsAutoStartEnabled();
     static void ToggleAutoStart();
     static void OpenAppDirectory();
-    static void OpenConfigFile();
+    static void OpenConfigDirectory();
     static void OpenLogDirectory();
 
     HINSTANCE m_hInst = nullptr;

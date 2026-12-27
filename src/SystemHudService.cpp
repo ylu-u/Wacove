@@ -724,17 +724,23 @@ bool WriteWmiBrightness(IWbemServices* svc, const std::wstring& instanceName, in
     level0To100 = std::clamp(level0To100, 0, 100);
 
     ComPtr<IWbemClassObject> cls;
-    if (FAILED(svc->GetObject(_bstr_t(L"WmiMonitorBrightnessMethods"), 0, nullptr, &cls, nullptr)) || !cls) {
+    HRESULT hr = svc->GetObject(_bstr_t(L"WmiMonitorBrightnessMethods"), 0, nullptr, &cls, nullptr);
+    if (FAILED(hr) || !cls) {
+        Log::Warn(L"SystemHudService: WmiMonitorBrightnessMethods GetObject failed (0x%08X)", static_cast<unsigned>(hr));
         return false;
     }
 
     ComPtr<IWbemClassObject> inParamsDef;
-    if (FAILED(cls->GetMethod(L"WmiSetBrightness", 0, &inParamsDef, nullptr)) || !inParamsDef) {
+    hr = cls->GetMethod(L"WmiSetBrightness", 0, &inParamsDef, nullptr);
+    if (FAILED(hr) || !inParamsDef) {
+        Log::Warn(L"SystemHudService: WmiSetBrightness GetMethod failed (0x%08X)", static_cast<unsigned>(hr));
         return false;
     }
 
     ComPtr<IWbemClassObject> inParams;
-    if (FAILED(inParamsDef->SpawnInstance(0, &inParams)) || !inParams) {
+    hr = inParamsDef->SpawnInstance(0, &inParams);
+    if (FAILED(hr) || !inParams) {
+        Log::Warn(L"SystemHudService: WmiSetBrightness SpawnInstance failed (0x%08X)", static_cast<unsigned>(hr));
         return false;
     }
 
@@ -742,29 +748,39 @@ bool WriteWmiBrightness(IWbemServices* svc, const std::wstring& instanceName, in
     VariantInit(&vTimeout);
     vTimeout.vt = VT_I4;
     vTimeout.lVal = 0;
-    inParams->Put(L"Timeout", 0, &vTimeout, 0);
+    hr = inParams->Put(L"Timeout", 0, &vTimeout, 0);
     VariantClear(&vTimeout);
+    if (FAILED(hr)) {
+        Log::Warn(L"SystemHudService: WmiSetBrightness Put(Timeout) failed (0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
 
     VARIANT vLevel{};
     VariantInit(&vLevel);
     vLevel.vt = VT_UI1;
     vLevel.bVal = static_cast<BYTE>(level0To100);
-    inParams->Put(L"Brightness", 0, &vLevel, 0);
+    hr = inParams->Put(L"Brightness", 0, &vLevel, 0);
     VariantClear(&vLevel);
+    if (FAILED(hr)) {
+        Log::Warn(L"SystemHudService: WmiSetBrightness Put(Brightness) failed (0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
 
-    // Escape backslashes inside WMI object path literal
+    // Escape backslashes and double quotes inside WMI object path literal;
+    // WmiMonitorBrightnessMethods requires double-quoted key strings matching __RELPATH
+    // (single quotes fail with WBEM_E_NOT_FOUND / 0x80041002).
     std::wstring escaped;
     escaped.reserve(instanceName.size() + 16);
     for (wchar_t ch : instanceName) {
-        if (ch == L'\\' || ch == L'\'') {
+        if (ch == L'\\' || ch == L'"') {
             escaped.push_back(L'\\');
         }
         escaped.push_back(ch);
     }
-    const std::wstring objPath = L"WmiMonitorBrightnessMethods.InstanceName='" + escaped + L"'";
+    const std::wstring objPath = L"WmiMonitorBrightnessMethods.InstanceName=\"" + escaped + L"\"";
 
     ComPtr<IWbemClassObject> outParams;
-    const HRESULT hr = svc->ExecMethod(
+    hr = svc->ExecMethod(
         _bstr_t(objPath.c_str()),
         _bstr_t(L"WmiSetBrightness"),
         0,
@@ -773,7 +789,12 @@ bool WriteWmiBrightness(IWbemServices* svc, const std::wstring& instanceName, in
         &outParams,
         nullptr
     );
-    return SUCCEEDED(hr);
+    if (FAILED(hr)) {
+        Log::Warn(L"SystemHudService: WmiSetBrightness failed (level=%d, hr=0x%08X)",
+            level0To100, static_cast<unsigned>(hr));
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -1399,19 +1420,30 @@ void SystemHudService::BrightnessWorkerLoop() {
             if (doWrite) {
                 const int level = std::clamp(static_cast<int>(std::lround(targetVal * 100.0f)), 0, 100);
                 bool changed = false;
+                int prevWrittenLevel = -1;
                 {
                     std::lock_guard<std::mutex> lock(echoMutex);
                     changed = (level != lastWrittenLevel);
                     if (changed) {
+                        prevWrittenLevel = lastWrittenLevel;
                         lastWrittenLevel = level;
                         lastSelfWriteMs = GetTickCount64();
                     }
                 }
+                bool ok = true;
                 if (changed) {
-                    WriteWmiBrightness(services.Get(), instanceName, level);
+                    ok = WriteWmiBrightness(services.Get(), instanceName, level);
+                    if (!ok) {
+                        std::lock_guard<std::mutex> lock(echoMutex);
+                        if (lastWrittenLevel == level) {
+                            lastWrittenLevel = prevWrittenLevel;
+                        }
+                    }
                     lastWmiWriteTickMs = GetTickCount64();
                 }
-                PublishEvent(HudKind::Brightness, static_cast<float>(level) / 100.0f, false, true, false);
+                if (ok) {
+                    PublishEvent(HudKind::Brightness, static_cast<float>(level) / 100.0f, false, true, false);
+                }
             }
         }
 

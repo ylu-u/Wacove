@@ -11,6 +11,7 @@
 #include "ReminderService.h"
 #include "Renderer.h"
 #include "SystemHudService.h"
+#include "TimerService.h"
 #include "TrayIcon.h"
 #include "WeatherService.h"
 #include "ZOrderGuard.h"
@@ -73,6 +74,10 @@ private:
     void SyncAmbientGlow();
     void DismissHud();
     void DismissNotification();
+    void SyncTimerVisualFlags();
+    void DismissTimerFinished();
+    void ExpandToTimerPage();
+    void NormalizeTimerWheelValue(int col);
     void ApplyHudSliderAtX(float dipX);
     void SyncHudTrackHeight(bool snap);
     float MeasureNotifBannerWidth(const NotificationItem& item) const;
@@ -140,6 +145,7 @@ private:
     NotificationService m_notifService;
     ReminderService m_reminderService;
     DrawerService m_drawerService;
+    TimerService m_timerService;
     Animator m_animator;
     LyricsRenderer m_lyricsRenderer;
     SettingsWindow m_settingsWindow;
@@ -206,6 +212,13 @@ private:
         Spring settleY;
         Spring pinBtnScale;
         Spring hover;
+        Spring offsetY;
+        Spring floatLift;
+        float lastContentY = 0.0f;
+        bool hasLastContentY = false;
+        bool pendingPinFlight = false;
+        bool pinLiftLowering = false;
+        float pinLiftTimer = 0.0f;
         bool initialized = false;
         bool lastPinned = false;
         bool targetHovered = false;
@@ -225,6 +238,7 @@ private:
     RECT m_lastSentExpandedRect{};
     int m_lastSentAllowed = -1;
     bool m_drawerConfirmClearArmed = false;
+    bool m_clipConfirmClearArmed = false;
     uint64_t m_copiedClipFeedbackId = 0;
     float m_drawerScrollTarget = 0.0f;
     float m_clipboardScrollTarget = 0.0f;
@@ -266,6 +280,13 @@ private:
     bool m_progressTimerActive = false;
     bool m_activityTimerActive = false;
     bool m_trimTimerActive = false;
+    UINT m_timerTickIntervalMs = 0;
+    bool m_timerFinishedActive = false;
+    bool m_expandToTimerPending = false;
+    int m_timerWheelDragCol = -1;
+    float m_timerWheelDragStartY = 0.0f;
+    float m_timerWheelDragStartVal = 0.0f;
+    bool m_timerWheelDragged = false;
     bool m_wasAnimating = false;
     bool m_windowHiddenForFullscreen = false;
     bool m_edgeDocked = false;

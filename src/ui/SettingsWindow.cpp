@@ -26,12 +26,22 @@ namespace {
 constexpr wchar_t kSettingsWndClass[] = L"WacoveSettingsWindow";
 constexpr UINT_PTR kTimerCaretBlink = 201;
 constexpr UINT WM_APP_FONT_DL_PROGRESS = WM_APP + 55;
+constexpr UINT WM_APP_BETTERNCM_DL_PROGRESS = WM_APP + 56;
 
 enum class FontDlState : int {
     Idle = 0,
     Downloading = 1,
     ReadyToInstall = 2,
     Failed = 3
+};
+
+enum class BetterNcmDlState : int {
+    Idle = 0,
+    Downloading = 1,
+    ReadyToLaunch = 2,
+    Launched = 3,
+    Failed = 4,
+    LaunchFailed = 5
 };
 
 struct ScopedWinHttp {
@@ -362,6 +372,361 @@ struct PingFangDownloadCoordinator {
 
 PingFangDownloadCoordinator g_pingFangDl;
 
+bool IsValidPeHeader(const uint8_t* buf, size_t len) {
+    return buf && len >= 2 && buf[0] == 'M' && buf[1] == 'Z';
+}
+
+std::wstring GetWacoveTempDownloadDir() {
+    wchar_t tempBuf[MAX_PATH]{};
+    const DWORD n = GetTempPathW(MAX_PATH, tempBuf);
+    std::wstring dir = (n > 0 && n < MAX_PATH) ? std::wstring(tempBuf, n) : L".\\";
+    if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') {
+        dir.push_back(L'\\');
+    }
+    dir += L"Wacove";
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    return dir;
+}
+
+bool EndsWithCaseInsensitive(const std::string& s, const char* suffix) {
+    if (!suffix) return false;
+    const size_t slen = strlen(suffix);
+    if (s.size() < slen) return false;
+    const size_t off = s.size() - slen;
+    for (size_t i = 0; i < slen; ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[off + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void QueryLatestBetterNcmInstallerAsset(
+    std::wstring& outUrl,
+    std::wstring& outFileName,
+    uint64_t& outExpectedSize,
+    const std::atomic<bool>& cancelFlag
+) {
+    outUrl = L"https://github.com/std-microblock/BetterNCM-Installer/releases/download/1.2.0/betterncm_installer.exe";
+    outFileName = L"betterncm_installer.exe";
+    outExpectedSize = 673280ULL;
+    if (cancelFlag.load()) return;
+
+    ScopedWinHttp sess(WinHttpOpen(L"Wacove/" WACOVE_VERSION_WSTR, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    if (!sess) return;
+    WinHttpSetTimeouts(sess.h, 3500, 3500, 4000, 4500);
+
+    ScopedWinHttp conn(WinHttpConnect(sess.h, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0));
+    if (!conn) return;
+    ScopedWinHttp req(WinHttpOpenRequest(conn.h, L"GET",
+                                         L"/repos/std-microblock/BetterNCM-Installer/releases/latest",
+                                         nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
+    if (!req) return;
+    if (!WinHttpSendRequest(req.h, L"Accept: application/vnd.github+json\r\n", static_cast<DWORD>(-1),
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(req.h, nullptr)) {
+        return;
+    }
+    DWORD status = 0, statusLen = sizeof(status);
+    if (!WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusLen, WINHTTP_NO_HEADER_INDEX) ||
+        status != 200) {
+        return;
+    }
+
+    std::string json;
+    json.reserve(8192);
+    while (!cancelFlag.load() && json.size() < 131072) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(req.h, &avail) || avail == 0) break;
+        const size_t chunk = std::min<size_t>(avail, 8192);
+        const size_t oldSz = json.size();
+        json.resize(oldSz + chunk);
+        DWORD got = 0;
+        if (!WinHttpReadData(req.h, json.data() + oldSz, static_cast<DWORD>(chunk), &got) || got == 0) {
+            json.resize(oldSz);
+            break;
+        }
+        json.resize(oldSz + got);
+    }
+
+    const std::string key = "\"browser_download_url\"";
+    size_t pos = 0;
+    while ((pos = json.find(key, pos)) != std::string::npos) {
+        const size_t q1 = json.find('"', pos + key.size());
+        const size_t q2 = (q1 != std::string::npos) ? json.find('"', q1 + 1) : std::string::npos;
+        if (q1 == std::string::npos || q2 == std::string::npos) break;
+        const std::string cand = json.substr(q1 + 1, q2 - q1 - 1);
+        pos = q2 + 1;
+        if (cand.size() > 12 && cand.rfind("https://", 0) == 0 && EndsWithCaseInsensitive(cand, ".exe")) {
+            const std::wstring wUrl = Utf8ToWideStr(cand);
+            if (!wUrl.empty()) {
+                outUrl = wUrl;
+                const size_t sl = wUrl.find_last_of(L'/');
+                if (sl != std::wstring::npos && sl + 1 < wUrl.size()) {
+                    outFileName = wUrl.substr(sl + 1);
+                }
+                break;
+            }
+        }
+    }
+}
+
+void DetectBetterNcmEnvironment(bool& outHasDir, bool& outHasInfLink) {
+    outHasDir = false;
+    outHasInfLink = false;
+
+    std::wstring dataDir;
+    wchar_t envBuf[MAX_PATH]{};
+    const DWORD envLen = GetEnvironmentVariableW(L"BETTERNCM_PROFILE", envBuf, MAX_PATH);
+    if (envLen > 0 && envLen < MAX_PATH) {
+        const DWORD attr = GetFileAttributesW(envBuf);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            dataDir.assign(envBuf, envLen);
+        }
+    }
+    if (dataDir.empty()) {
+        const DWORD attr = GetFileAttributesW(L"C:\\betterncm");
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            dataDir = L"C:\\betterncm";
+        }
+    }
+    if (dataDir.empty()) return;
+
+    while (!dataDir.empty() && (dataDir.back() == L'\\' || dataDir.back() == L'/')) {
+        dataDir.pop_back();
+    }
+    outHasDir = true;
+
+    const std::wstring pattern = dataDir + L"\\plugins\\*inflink*.plugin";
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                outHasInfLink = true;
+                break;
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+}
+
+struct BetterNcmDownloadCoordinator {
+    std::atomic<int> state{ static_cast<int>(BetterNcmDlState::Idle) };
+    std::atomic<uint64_t> downloadedBytes{ 0 };
+    std::atomic<uint64_t> totalBytes{ 673280ULL };
+    std::atomic<bool> cancelFlag{ false };
+    std::atomic<HWND> notifyHwnd{ nullptr };
+
+    std::mutex mtx;
+    std::wstring savedFilePath;
+    std::thread worker;
+
+    ~BetterNcmDownloadCoordinator() {
+        cancelFlag.store(true);
+        notifyHwnd.store(nullptr);
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+
+    void NotifyUi(WPARAM autoLaunchFlag = 0) const {
+        HWND h = notifyHwnd.load();
+        if (h && IsWindow(h)) {
+            PostMessageW(h, WM_APP_BETTERNCM_DL_PROGRESS, autoLaunchFlag, 0);
+        }
+    }
+
+    std::wstring GetSavedPath() {
+        std::lock_guard<std::mutex> lock(mtx);
+        return savedFilePath;
+    }
+
+    void Cancel() {
+        cancelFlag.store(true);
+        if (worker.joinable()) {
+            worker.join();
+        }
+        downloadedBytes.store(0);
+        state.store(static_cast<int>(BetterNcmDlState::Idle));
+        NotifyUi();
+    }
+
+    void Start(HWND hwnd) {
+        notifyHwnd.store(hwnd);
+        if (state.load() == static_cast<int>(BetterNcmDlState::Downloading)) {
+            return;
+        }
+        cancelFlag.store(true);
+        if (worker.joinable()) {
+            worker.join();
+        }
+        cancelFlag.store(false);
+        downloadedBytes.store(0);
+        totalBytes.store(673280ULL);
+        state.store(static_cast<int>(BetterNcmDlState::Downloading));
+        NotifyUi();
+
+        worker = std::thread([this]() {
+            std::wstring directUrl;
+            std::wstring fileName;
+            uint64_t expectedSize = 673280ULL;
+            QueryLatestBetterNcmInstallerAsset(directUrl, fileName, expectedSize, cancelFlag);
+            if (cancelFlag.load()) {
+                state.store(static_cast<int>(BetterNcmDlState::Idle));
+                NotifyUi();
+                return;
+            }
+            totalBytes.store(expectedSize);
+
+            const std::wstring folder = GetWacoveTempDownloadDir();
+            const std::wstring finalPath = folder + L"\\" + fileName;
+            const std::wstring partPath  = finalPath + L".part";
+
+            const std::wstring candidates[3] = {
+                directUrl,
+                L"https://gh-proxy.com/" + directUrl,
+                L"https://ghfast.top/" + directUrl
+            };
+
+            bool success = false;
+            for (const auto& url : candidates) {
+                if (cancelFlag.load()) break;
+
+                std::wstring host, path;
+                INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT;
+                if (!CrackHttpsUrl(url, host, path, port)) continue;
+
+                ScopedWinHttp sess(WinHttpOpen(L"Wacove/" WACOVE_VERSION_WSTR, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+                if (!sess) continue;
+                WinHttpSetTimeouts(sess.h, 6000, 7000, 12000, 15000);
+
+                ScopedWinHttp conn(WinHttpConnect(sess.h, host.c_str(), port, 0));
+                if (!conn) continue;
+                ScopedWinHttp req(WinHttpOpenRequest(conn.h, L"GET", path.c_str(), nullptr,
+                                                     WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
+                if (!req) continue;
+
+                if (!WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+                    !WinHttpReceiveResponse(req.h, nullptr)) {
+                    continue;
+                }
+
+                DWORD status = 0, statusLen = sizeof(status);
+                if (!WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                         WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusLen, WINHTTP_NO_HEADER_INDEX) ||
+                    status != 200) {
+                    continue;
+                }
+
+                wchar_t clBuf[64]{};
+                DWORD clBytes = sizeof(clBuf);
+                uint64_t contentLen = 0;
+                if (WinHttpQueryHeaders(req.h, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+                                        clBuf, &clBytes, WINHTTP_NO_HEADER_INDEX)) {
+                    contentLen = _wcstoui64(clBuf, nullptr, 10);
+                    if (contentLen > 64 * 1024) {
+                        totalBytes.store(contentLen);
+                    }
+                }
+
+                HANDLE hFile = CreateFileW(partPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hFile == INVALID_HANDLE_VALUE) {
+                    break;
+                }
+
+                std::vector<uint8_t> buf(32768);
+                uint64_t writtenTotal = 0;
+                bool headerChecked = false;
+                bool streamOk = true;
+                uint64_t lastNotifyMs = 0;
+
+                while (!cancelFlag.load()) {
+                    DWORD avail = 0;
+                    if (!WinHttpQueryDataAvailable(req.h, &avail)) {
+                        streamOk = false;
+                        break;
+                    }
+                    if (avail == 0) {
+                        break; // EOF
+                    }
+                    const DWORD toRead = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
+                    DWORD got = 0;
+                    if (!WinHttpReadData(req.h, buf.data(), toRead, &got) || got == 0) {
+                        break;
+                    }
+
+                    if (!headerChecked) {
+                        if (!IsValidPeHeader(buf.data(), got)) {
+                            streamOk = false;
+                            break;
+                        }
+                        headerChecked = true;
+                    }
+
+                    DWORD diskWritten = 0;
+                    if (!WriteFile(hFile, buf.data(), got, &diskWritten, nullptr) || diskWritten != got) {
+                        streamOk = false;
+                        break;
+                    }
+                    writtenTotal += got;
+                    downloadedBytes.store(writtenTotal);
+
+                    const uint64_t nowMs = GetTickCount64();
+                    if (nowMs - lastNotifyMs >= 35) {
+                        lastNotifyMs = nowMs;
+                        NotifyUi(0);
+                    }
+                }
+
+                CloseHandle(hFile);
+
+                if (cancelFlag.load()) {
+                    DeleteFileW(partPath.c_str());
+                    state.store(static_cast<int>(BetterNcmDlState::Idle));
+                    NotifyUi(0);
+                    return;
+                }
+
+                const bool sizeMatches = (contentLen == 0) ? (writtenTotal > 64 * 1024) : (writtenTotal == contentLen);
+                if (streamOk && headerChecked && sizeMatches) {
+                    if (MoveFileExW(partPath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                        {
+                            std::lock_guard<std::mutex> lock(mtx);
+                            savedFilePath = finalPath;
+                        }
+                        totalBytes.store(writtenTotal);
+                        downloadedBytes.store(writtenTotal);
+                        success = true;
+                        break;
+                    }
+                }
+
+                DeleteFileW(partPath.c_str());
+                downloadedBytes.store(0);
+            }
+
+            if (cancelFlag.load()) {
+                state.store(static_cast<int>(BetterNcmDlState::Idle));
+                NotifyUi(0);
+            } else if (success) {
+                state.store(static_cast<int>(BetterNcmDlState::ReadyToLaunch));
+                NotifyUi(1);
+            } else {
+                Log::Warn(L"BetterNCM-Installer download failed from GitHub and mirrors");
+                state.store(static_cast<int>(BetterNcmDlState::Failed));
+                NotifyUi(0);
+            }
+        });
+    }
+};
+
+BetterNcmDownloadCoordinator g_betterNcmDl;
+
 bool PickFolderDialog(HWND owner, std::wstring& outFolder) {
     outFolder.clear();
     Microsoft::WRL::ComPtr<IFileOpenDialog> dlg;
@@ -541,7 +906,7 @@ std::wstring TrimWhitespace(const std::wstring& s) {
 
 int SwitchSlotFromKind(int kindInt, int firstSwitchInt) {
     const int offset = kindInt - firstSwitchInt;
-    return (offset >= 0 && offset <= 8) ? offset : -1;
+    return (offset >= 0 && offset <= 9) ? offset : -1;
 }
 
 const wchar_t* CategoryTitle(int idx) {
@@ -595,6 +960,7 @@ bool SettingsWindow::GetSwitchConfigValue(int slot) const {
     case 6: return m_ctx.config->showCalendarSchedule;
     case 7: return m_ctx.config->drawerAutoOpenPage;
     case 8: return m_ctx.config->enableClipboardSync;
+    case 9: return m_ctx.config->showIdleClock;
     default: return false;
     }
 }
@@ -621,6 +987,7 @@ void SettingsWindow::CommitSwitchValue(int slot, bool newVal) {
     case 6: m_ctx.config->showCalendarSchedule = newVal; break;
     case 7: m_ctx.config->drawerAutoOpenPage = newVal; break;
     case 8: m_ctx.config->enableClipboardSync = newVal; break;
+    case 9: m_ctx.config->showIdleClock = newVal; break;
     default: break;
     }
 
@@ -652,6 +1019,8 @@ void SettingsWindow::Open(HINSTANCE hInst, SettingsContext ctx) {
 
     if (m_hwnd && IsWindow(m_hwnd)) {
         g_pingFangDl.notifyHwnd.store(m_hwnd);
+        g_betterNcmDl.notifyHwnd.store(m_hwnd);
+        RefreshBetterNcmStatus();
         if (m_ctx.onRequestRefreshMediaSources) m_ctx.onRequestRefreshMediaSources();
         if (IsIconic(m_hwnd)) {
             ShowWindow(m_hwnd, SW_RESTORE);
@@ -756,6 +1125,8 @@ void SettingsWindow::Open(HINSTANCE hInst, SettingsContext ctx) {
     CreateLayeredSurface(static_cast<uint32_t>(winW), static_cast<uint32_t>(winH));
     EnsureDeviceResources();
     g_pingFangDl.notifyHwnd.store(m_hwnd);
+    g_betterNcmDl.notifyHwnd.store(m_hwnd);
+    RefreshBetterNcmStatus();
     if (m_ctx.onRequestRefreshMediaSources) {
         m_ctx.onRequestRefreshMediaSources();
     }
@@ -770,6 +1141,9 @@ void SettingsWindow::Close() {
         HWND h = m_hwnd;
         if (g_pingFangDl.notifyHwnd.load() == h) {
             g_pingFangDl.notifyHwnd.store(nullptr);
+        }
+        if (g_betterNcmDl.notifyHwnd.load() == h) {
+            g_betterNcmDl.notifyHwnd.store(nullptr);
         }
         m_hwnd = nullptr;
         if (IsWindow(h)) {
@@ -1410,6 +1784,51 @@ bool SettingsWindow::InstallDownloadedPingFang() {
     return m_hasPingFangInstalled;
 }
 
+void SettingsWindow::RefreshBetterNcmStatus() {
+    DetectBetterNcmEnvironment(m_hasBetterNcmDir, m_hasInfLinkPlugin);
+}
+
+void SettingsWindow::StartBetterNcmDownloadFlow() {
+    if (g_betterNcmDl.state.load() == static_cast<int>(BetterNcmDlState::Downloading)) {
+        return;
+    }
+    g_betterNcmDl.Start(m_hwnd);
+    m_dirty = true;
+}
+
+void SettingsWindow::CancelBetterNcmDownload() {
+    g_betterNcmDl.Cancel();
+    m_dirty = true;
+}
+
+bool SettingsWindow::LaunchBetterNcmInstaller() {
+    const std::wstring exePath = g_betterNcmDl.GetSavedPath();
+    if (exePath.empty() || GetFileAttributesW(exePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        StartBetterNcmDownloadFlow();
+        return false;
+    }
+    std::wstring workDir;
+    const size_t sl = exePath.find_last_of(L"\\/");
+    if (sl != std::wstring::npos) {
+        workDir = exePath.substr(0, sl);
+    }
+    const HINSTANCE res = ShellExecuteW(
+        m_hwnd,
+        L"open",
+        exePath.c_str(),
+        nullptr,
+        workDir.empty() ? nullptr : workDir.c_str(),
+        SW_SHOWNORMAL
+    );
+    const bool ok = (reinterpret_cast<INT_PTR>(res) > 32);
+    g_betterNcmDl.state.store(static_cast<int>(ok ? BetterNcmDlState::Launched : BetterNcmDlState::LaunchFailed));
+    if (!ok) {
+        Log::Warn(L"BetterNCM-Installer launch failed (code=%lld)", static_cast<long long>(reinterpret_cast<INT_PTR>(res)));
+    }
+    m_dirty = true;
+    return ok;
+}
+
 void SettingsWindow::ReleaseAllResources() {
     ReleaseLayeredSurface();
     m_roundStroke.Reset();
@@ -1638,18 +2057,36 @@ void SettingsWindow::DrawSidebar(const D2D1_RECT_F& body, float dark) {
 
     DrawTrafficLights(sideCard, dark);
 
-    // 6 Sidebar Categories — pure instant macOS selection (zero hover box, zero icon zoom)
+    // Grouped Sidebar Categories (Core / Components / About) — pure instant macOS selection
     constexpr float kRowH = 32.0f;
     constexpr float kRowStep = 35.0f;
-    const float startY = sideCard.top + 52.0f;
+    constexpr float kGroupGap = 16.0f;
+    float curY = sideCard.top + 52.0f;
 
-    for (int i = 0; i < static_cast<int>(Category::Count); ++i) {
-        const Category cat = static_cast<Category>(i);
+    struct SidebarEntry {
+        Category cat;
+        bool newGroup;
+    };
+    static constexpr SidebarEntry kSidebarOrder[] = {
+        { Category::General,    false },
+        { Category::Appearance, false },
+        { Category::Media,      true  },
+        { Category::Weather,    false },
+        { Category::Schedule,   false },
+        { Category::Drawer,     false },
+        { Category::About,      true  }
+    };
+
+    for (const auto& entry : kSidebarOrder) {
+        if (entry.newGroup) {
+            curY += kGroupGap;
+        }
+        const Category cat = entry.cat;
+        const int catIdx = static_cast<int>(cat);
         const bool selected = (m_category == cat);
 
-        const float y0 = startY + i * kRowStep;
-        const D2D1_RECT_F rowRect = D2D1::RectF(sideCard.left + 8.0f, y0, sideCard.right - 8.0f, y0 + kRowH);
-        m_hits.push_back(HitBox{ HitKind::NavCategory, i, rowRect, {}, false });
+        const D2D1_RECT_F rowRect = D2D1::RectF(sideCard.left + 8.0f, curY, sideCard.right - 8.0f, curY + kRowH);
+        m_hits.push_back(HitBox{ HitKind::NavCategory, catIdx, rowRect, {}, false });
 
         if (selected) {
             // Exact Apple Blue selection capsule from Image 1
@@ -1665,8 +2102,10 @@ void SettingsWindow::DrawSidebar(const D2D1_RECT_F& body, float dark) {
             ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)
             : LerpColor(HexRgba(0x2B2B2E, 0.92f), HexRgba(0xEBEBF0, 0.92f), dark);
         IDWriteTextFormat* fmt = selected ? m_fmtNavSelected.Get() : m_fmtNav.Get();
-        const wchar_t* label = CategoryTitle(i);
+        const wchar_t* label = CategoryTitle(catIdx);
         m_dcRT->DrawTextW(label, static_cast<UINT32>(wcslen(label)), fmt, textRect, Brush(textCol), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+        curY += kRowStep;
     }
 }
 
@@ -2123,7 +2562,7 @@ void SettingsWindow::DrawGeneralCategory(float left, float right, float& curY, f
     DrawCardDivider(left, right, card1.top + 1 * kRowH, dark);
     DrawSwitchRow(left, right, card1.top + 1 * kRowH, kRowH, L"鼠标悬停自动展开", HitKind::SwitchHoverExpand, 1, dark);
     DrawCardDivider(left, right, card1.top + 2 * kRowH, dark);
-    DrawSwitchRow(left, right, card1.top + 2 * kRowH, kRowH, L"全屏应用自动避让", HitKind::SwitchFullscreenHide, 2, dark);
+    DrawSwitchRow(left, right, card1.top + 2 * kRowH, kRowH, L"空闲时显示时间", HitKind::SwitchIdleClock, 9, dark);
     DrawCardDivider(left, right, card1.top + 3 * kRowH, dark);
     DrawSwitchRow(left, right, card1.top + 3 * kRowH, kRowH, L"同步系统通知", HitKind::SwitchNotifications, 3, dark);
 
@@ -2132,20 +2571,23 @@ void SettingsWindow::DrawGeneralCategory(float left, float right, float& curY, f
     DrawSectionHeader(left, right, curY, L"最大化避让", dark);
     const int hideMode = std::clamp(m_ctx.config->maximizedHideMode, 0, 2);
     const bool showSensRow = (hideMode == 0);
-    const D2D1_RECT_F cardMax = D2D1::RectF(left, curY, right, curY + kRowH * (showSensRow ? 2.0f : 1.0f));
+    const D2D1_RECT_F cardMax = D2D1::RectF(left, curY, right, curY + kRowH * (showSensRow ? 3.0f : 2.0f));
     DrawCardContainer(cardMax, dark);
 
+    DrawSwitchRow(left, right, cardMax.top + 0 * kRowH, kRowH, L"全屏应用自动避让", HitKind::SwitchFullscreenHide, 2, dark);
+    DrawCardDivider(left, right, cardMax.top + 1 * kRowH, dark);
+
     static constexpr const wchar_t* kMaxModeLabels[3] = { L"默认", L"保留", L"隐藏" };
-    DrawSingleRowLabel(left, right - 180.0f, cardMax.top, kRowH, L"窗口最大化隐藏", dark);
-    DrawSegmentedControl(D2D1::RectF(right - 15.0f - 156.0f, cardMax.top + 8.5f, right - 15.0f, cardMax.top + kRowH - 8.5f),
+    DrawSingleRowLabel(left, right - 180.0f, cardMax.top + kRowH, kRowH, L"窗口最大化隐藏", dark);
+    DrawSegmentedControl(D2D1::RectF(right - 15.0f - 156.0f, cardMax.top + kRowH + 8.5f, right - 15.0f, cardMax.top + 2.0f * kRowH - 8.5f),
                          kMaxModeLabels, 3, hideMode, HitKind::SegMaxHideMode, dark);
 
     if (showSensRow) {
-        DrawCardDivider(left, right, cardMax.top + kRowH, dark);
+        DrawCardDivider(left, right, cardMax.top + 2.0f * kRowH, dark);
         static constexpr const wchar_t* kSensLabels[3] = { L"灵敏", L"默认", L"从容" };
         const int sensIdx = std::clamp(m_ctx.config->edgeTriggerSensitivity, 0, 2);
-        DrawSingleRowLabel(left, right - 180.0f, cardMax.top + kRowH, kRowH, L"贴边触发灵敏度", dark);
-        DrawSegmentedControl(D2D1::RectF(right - 15.0f - 156.0f, cardMax.top + kRowH + 8.5f, right - 15.0f, cardMax.bottom - 8.5f),
+        DrawSingleRowLabel(left, right - 180.0f, cardMax.top + 2.0f * kRowH, kRowH, L"贴边触发灵敏度", dark);
+        DrawSegmentedControl(D2D1::RectF(right - 15.0f - 156.0f, cardMax.top + 2.0f * kRowH + 8.5f, right - 15.0f, cardMax.bottom - 8.5f),
                              kSensLabels, 3, sensIdx, HitKind::SegEdgeSensitivity, dark);
     }
 
@@ -2153,8 +2595,8 @@ void SettingsWindow::DrawGeneralCategory(float left, float right, float& curY, f
         const wchar_t* maxNote = (hideMode == 0)
             ? L"桌面常驻显示；窗口最大化超时后液态收起为顶部液滴，移至液滴即可唤醒，不影响浏览器标签点击。"
             : ((hideMode == 1)
-                ? L"窗口最大化时始终保留完整刘海（不影响全屏视频与游戏自动隐藏）。"
-                : L"检测到最大化窗口立即收起为默认顶部液滴，返回桌面自动恢复，全屏完全隐藏。");
+                ? L"窗口最大化时始终保留完整刘海（独立于上方全屏避让开关）。"
+                : L"检测到最大化窗口立即收起为默认顶部液滴，返回桌面自动恢复。");
         const float noteW = MeasureTextWidth(maxNote, m_fmtFootnote.Get());
         const float availW = std::max(100.0f, (right - 4.0f) - (left + 5.0f));
         const bool wraps = (noteW > availW - 4.0f);
@@ -2637,7 +3079,7 @@ void SettingsWindow::DrawMediaCategory(float left, float right, float& curY, flo
     curY += 10.0f;
     DrawSectionHeader(left, right, curY, L"在线歌词", dark);
     constexpr float kSubH = 42.0f;
-    const D2D1_RECT_F card2 = D2D1::RectF(left, curY, right, curY + kSubH * 2.0f);
+    const D2D1_RECT_F card2 = D2D1::RectF(left, curY, right, curY + kSubH * 3.0f);
     DrawCardContainer(card2, dark);
 
     DrawSwitchRow(left, right, card2.top, kSubH, L"显示双语歌词译文", HitKind::SwitchTranslation, 4, dark);
@@ -2645,10 +3087,145 @@ void SettingsWindow::DrawMediaCategory(float left, float right, float& curY, flo
     DrawSingleRowLabel(left, right - 260.0f, card2.top + kSubH, kSubH, L"歌词源", dark);
     const wchar_t* srcTag = L"酷狗 / 网易云 / QQ 多源智能 · 零缓存";
     m_dcRT->DrawTextW(srcTag, static_cast<UINT32>(wcslen(srcTag)), m_fmtRowValue.Get(),
-                      D2D1::RectF(right - 260.0f, card2.top + kSubH, right - 15.0f, card2.bottom),
+                      D2D1::RectF(right - 260.0f, card2.top + kSubH, right - 15.0f, card2.top + kSubH * 2.0f),
                       Brush(LerpColor(HexRgba(0x6E6E73), HexRgba(0x98989D), dark)));
 
+    const float r3Top = card2.top + kSubH * 2.0f;
+    DrawCardDivider(left, right, r3Top, dark);
+    DrawSingleRowLabel(left, right - 310.0f, r3Top, kSubH, L"网易云播放拉取", dark);
+
+    const BetterNcmDlState ncmState = static_cast<BetterNcmDlState>(g_betterNcmDl.state.load());
+    const D2D1_COLOR_F linkCol = LerpColor(HexRgba(0x007AFF), HexRgba(0x0A84FF), dark);
+    const D2D1_COLOR_F mutedCol = LerpColor(HexRgba(0x6E6E73), HexRgba(0x98989D), dark);
+    const D2D1_COLOR_F okCol = LerpColor(HexRgba(0x248A3D, 0.92f), HexRgba(0x32D74B, 0.92f), dark);
+    const D2D1_COLOR_F errCol = LerpColor(HexRgba(0xD9382E, 0.92f), HexRgba(0xFF6961, 0.92f), dark);
+    const float r3Right = right - 15.0f;
+    const float r3Cy = r3Top + kSubH * 0.5f;
+
+    if (m_fmtRowValue) {
+        m_fmtRowValue->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        auto drawRightLink = [&](float& rx, const std::wstring& label, HitKind kind) {
+            const float w = MeasureTextWidth(label, m_fmtRowValue.Get());
+            const float x0 = rx - w;
+            const D2D1_RECT_F hitRc = D2D1::RectF(x0 - 3.0f, r3Top + 6.0f, rx + 3.0f, r3Top + kSubH - 6.0f);
+            m_hits.push_back(HitBox{ kind, 0, hitRc, {}, false });
+            const bool hov = (m_hoveredKind == kind);
+            const bool prs = (m_pressedKind == kind);
+            D2D1_COLOR_F col = linkCol;
+            if (prs) col.a = 0.65f;
+            m_dcRT->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), m_fmtRowValue.Get(),
+                              D2D1::RectF(x0, r3Top, rx + 4.0f, r3Top + kSubH), Brush(col));
+            if (hov) {
+                m_dcRT->DrawLine(D2D1::Point2F(x0, r3Cy + 8.0f), D2D1::Point2F(rx, r3Cy + 8.0f), Brush(col), 0.95f);
+            }
+            rx = x0;
+        };
+        auto drawRightText = [&](float& rx, const std::wstring& txt, D2D1_COLOR_F col) {
+            const float w = MeasureTextWidth(txt, m_fmtRowValue.Get());
+            const float x0 = rx - w;
+            m_dcRT->DrawTextW(txt.c_str(), static_cast<UINT32>(txt.size()), m_fmtRowValue.Get(),
+                              D2D1::RectF(x0, r3Top, rx + 4.0f, r3Top + kSubH), Brush(col));
+            rx = x0;
+        };
+
+        float rx = r3Right;
+        if (ncmState == BetterNcmDlState::Downloading) {
+            drawRightLink(rx, L"取消", HitKind::BtnCancelBetterNcmDownload);
+            const uint64_t got = g_betterNcmDl.downloadedBytes.load();
+            const uint64_t tot = std::max<uint64_t>(1ULL, g_betterNcmDl.totalBytes.load());
+            wchar_t progLbl[64]{};
+            if (got == 0) {
+                wcscpy_s(progLbl, L"正在连接 GitHub…  ");
+            } else {
+                const int pct = static_cast<int>(std::lround(
+                    std::clamp(static_cast<double>(got) / static_cast<double>(tot), 0.0, 1.0) * 100.0));
+                _snwprintf_s(progLbl, _TRUNCATE, L"正在下载… %d%%  ", pct);
+            }
+            drawRightText(rx, progLbl, mutedCol);
+        } else if (ncmState == BetterNcmDlState::ReadyToLaunch) {
+            drawRightLink(rx, L"立即启动安装器", HitKind::BtnLaunchBetterNcm);
+            drawRightText(rx, L"下载完成  ·  ", okCol);
+        } else if (ncmState == BetterNcmDlState::Launched) {
+            drawRightLink(rx, L"重新打开", HitKind::BtnLaunchBetterNcm);
+            drawRightText(rx, L"已启动 BetterNCM 安装器  ·  ", okCol);
+        } else if (ncmState == BetterNcmDlState::Failed || ncmState == BetterNcmDlState::LaunchFailed) {
+            drawRightLink(rx, L"GitHub", HitKind::BtnOpenBetterNcmGithub);
+            drawRightText(rx, L"  ·  ", mutedCol);
+            drawRightLink(rx, L"重试", ncmState == BetterNcmDlState::LaunchFailed
+                ? HitKind::BtnLaunchBetterNcm : HitKind::BtnInstallBetterNcm);
+            drawRightText(rx, ncmState == BetterNcmDlState::LaunchFailed ? L"启动失败  " : L"下载失败  ", errCol);
+        } else if (m_hasInfLinkPlugin) {
+            drawRightLink(rx, L"重装", HitKind::BtnInstallBetterNcm);
+            drawRightText(rx, L"已安装 BetterNCM · InfLink-rs  ", okCol);
+        } else if (m_hasBetterNcmDir) {
+            drawRightLink(rx, L"重装", HitKind::BtnInstallBetterNcm);
+            drawRightText(rx, L"  ·  ", mutedCol);
+            drawRightLink(rx, L"InfLink-rs", HitKind::BtnOpenInfLinkGithub);
+            drawRightText(rx, L"BetterNCM 已就绪，待装 ", mutedCol);
+        } else {
+            drawRightLink(rx, L"一键安装 BetterNCM", HitKind::BtnInstallBetterNcm);
+        }
+        m_fmtRowValue->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+    }
+
     curY = card2.bottom;
+
+    // Download progress bar right below the Online Lyrics card when downloading BetterNCM-Installer
+    if (ncmState == BetterNcmDlState::Downloading && m_fmtFootnote) {
+        const float noteX = left + 5.0f;
+        const float yTop = curY + 7.5f;
+        const uint64_t got = g_betterNcmDl.downloadedBytes.load();
+        const uint64_t tot = std::max<uint64_t>(1ULL, g_betterNcmDl.totalBytes.load());
+        const float ratio = std::clamp(static_cast<float>(static_cast<double>(got) / static_cast<double>(tot)), 0.0f, 1.0f);
+
+        wchar_t sizeTxt[96]{};
+        if (got == 0) {
+            wcscpy_s(sizeTxt, L"正在从 GitHub 获取 BetterNCM 安装器…");
+        } else {
+            _snwprintf_s(sizeTxt, _TRUNCATE, L"BetterNCM-Installer  %.2f / %.2f MB",
+                         static_cast<double>(got) / (1024.0 * 1024.0),
+                         static_cast<double>(tot) / (1024.0 * 1024.0));
+        }
+        m_dcRT->DrawTextW(sizeTxt, static_cast<UINT32>(wcslen(sizeTxt)), m_fmtFootnote.Get(),
+                          D2D1::RectF(noteX, yTop, right - 5.0f, yTop + 18.0f), Brush(mutedCol));
+
+        const D2D1_RECT_F barTrack = D2D1::RectF(noteX, yTop + 19.5f, right - 5.0f, yTop + 23.7f);
+        m_dcRT->FillRoundedRectangle(
+            D2D1::RoundedRect(barTrack, 2.1f, 2.1f),
+            Brush(LerpColor(D2D1::ColorF(0, 0, 0, 0.09f), D2D1::ColorF(1, 1, 1, 0.14f), dark)));
+        const float fillW = std::max(6.0f, (barTrack.right - barTrack.left) * std::max(0.03f, ratio));
+        const D2D1_RECT_F barFill = D2D1::RectF(barTrack.left, barTrack.top,
+                                                std::min(barTrack.right, barTrack.left + fillW), barTrack.bottom);
+        m_dcRT->FillRoundedRectangle(D2D1::RoundedRect(barFill, 2.1f, 2.1f), Brush(linkCol));
+        curY = barTrack.bottom + 2.0f;
+    }
+
+    // Footnote explaining why NetEase Cloud Music cannot provide timeline sync natively
+    if (m_fmtFootnote) {
+        const wchar_t* ncmNote =
+            L"网易云音乐桌面端未完整实现 Windows SMTC 时间轴接口，仅上报歌名与播放状态，不上报实时进度与拖动位置，导致歌词无法精准定位。"
+            L"点击上方安装 BetterNCM 后，在内置插件商店安装 InfLink-rs 并重启网易云即可完整拉取进度；"
+            L"QQ 音乐请更新至新版并在「设置 → 常规设置 → 通知」开启 SMTC。";
+        const float noteX = left + 5.0f;
+        const float noteW = std::max(40.0f, right - 4.0f - noteX);
+        float noteH = 48.0f;
+        if (m_dwrite) {
+            Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+            if (SUCCEEDED(m_dwrite->CreateTextLayout(
+                    ncmNote, static_cast<UINT32>(wcslen(ncmNote)),
+                    m_fmtFootnote.Get(), noteW, 400.0f, &layout)) && layout) {
+                DWRITE_TEXT_METRICS tm{};
+                if (SUCCEEDED(layout->GetMetrics(&tm))) {
+                    noteH = std::ceil(tm.height) + 2.0f;
+                }
+            }
+        }
+        const float noteY = curY + 7.5f;
+        m_dcRT->DrawTextW(ncmNote, static_cast<UINT32>(wcslen(ncmNote)), m_fmtFootnote.Get(),
+                          D2D1::RectF(noteX, noteY, right - 4.0f, noteY + noteH + 4.0f),
+                          Brush(LerpColor(HexRgba(0x6E6E73, 0.90f), HexRgba(0x98989D, 0.88f), dark)));
+        curY = noteY + noteH;
+    }
 }
 
 void SettingsWindow::DrawThemePreviewThumbnail(const D2D1_RECT_F& thumbRect, int mode, bool selected, bool hovered, float dark) {
@@ -2901,7 +3478,7 @@ void SettingsWindow::DrawDrawerCategory(float left, float right, float& curY, fl
                           Brush(txt), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     };
 
-    DrawSectionHeader(left, right, curY, L"文件抽屉（中转站）", dark);
+    DrawSectionHeader(left, right, curY, L"文件抽屉", dark);
     const D2D1_RECT_F card1 = D2D1::RectF(left, curY, right, curY + kRowH * 3.0f);
     DrawCardContainer(card1, dark);
 
@@ -2947,7 +3524,7 @@ void SettingsWindow::DrawDrawerCategory(float left, float right, float& curY, fl
     const D2D1_RECT_F card2 = D2D1::RectF(left, curY, right, curY + kRowH * 3.0f);
     DrawCardContainer(card2, dark);
 
-    DrawSwitchRow(left, right, card2.top, kRowH, L"同步系统剪贴板（仅记录已固定项）", HitKind::SwitchClipboardSync, 8, dark);
+    DrawSwitchRow(left, right, card2.top, kRowH, L"同步系统剪贴板", HitKind::SwitchClipboardSync, 8, dark);
 
     const float p2 = card2.top + kRowH;
     DrawCardDivider(left, right, p2, dark);
@@ -2974,7 +3551,7 @@ void SettingsWindow::DrawDrawerCategory(float left, float right, float& curY, fl
                    L"清空已固定", m_ctx.pinnedClipCount > 0, HitKind::BtnClearPinnedClips);
 
     if (m_fmtFootnote) {
-        const std::wstring pPathLine = L"固定路径：" + shortenPath(effPin) + L" · 实时剪贴板仅存于内存";
+        const std::wstring pPathLine = L"固定路径：" + shortenPath(effPin) + L" · 未固定记录仅存于内存";
         m_dcRT->DrawTextW(pPathLine.c_str(), static_cast<UINT32>(pPathLine.size()), m_fmtFootnote.Get(),
                           D2D1::RectF(left + 5.0f, card2.bottom + 5.5f, right - 4.0f, card2.bottom + 24.0f),
                           Brush(LerpColor(HexRgba(0x6E6E73, 0.90f), HexRgba(0x98989D, 0.88f), dark)));
@@ -3036,9 +3613,9 @@ void SettingsWindow::DrawAboutCategory(float left, float right, float& curY, flo
         HitKind kind;
     };
     const ActionRow actions[3] = {
-        { L"打开程序安装文件夹", HitKind::BtnOpenAppDir },
-        { L"打开配置文件 (config.ini)", HitKind::BtnOpenConfigFile },
-        { L"打开运行日志目录", HitKind::BtnOpenLogDir }
+        { L"打开安装文件夹", HitKind::BtnOpenAppDir },
+        { L"打开配置文件夹", HitKind::BtnOpenConfigDir },
+        { L"打开日志文件夹", HitKind::BtnOpenLogDir }
     };
 
     for (int i = 0; i < 3; ++i) {
@@ -3090,8 +3667,11 @@ void SettingsWindow::SelectCategory(Category cat) {
     if (m_category == cat) return;
     EndEdit(true);
     m_category = cat;
-    if (cat == Category::Media && m_ctx.onRequestRefreshMediaSources) {
-        m_ctx.onRequestRefreshMediaSources();
+    if (cat == Category::Media) {
+        RefreshBetterNcmStatus();
+        if (m_ctx.onRequestRefreshMediaSources) {
+            m_ctx.onRequestRefreshMediaSources();
+        }
     }
     m_scrollY = 0.0f;
     m_scrollTarget = 0.0f;
@@ -3242,6 +3822,21 @@ void SettingsWindow::HandleClick(const HitBox& hit) {
     case HitKind::BtnOpenPingFangGithub:
         ShellExecuteW(nullptr, L"open", L"https://github.com/ACT-02/PingFangUI-VF/releases/latest", nullptr, nullptr, SW_SHOWNORMAL);
         return;
+    case HitKind::BtnInstallBetterNcm:
+        StartBetterNcmDownloadFlow();
+        return;
+    case HitKind::BtnCancelBetterNcmDownload:
+        CancelBetterNcmDownload();
+        return;
+    case HitKind::BtnLaunchBetterNcm:
+        LaunchBetterNcmInstaller();
+        return;
+    case HitKind::BtnOpenBetterNcmGithub:
+        ShellExecuteW(nullptr, L"open", L"https://github.com/std-microblock/BetterNCM-Installer/releases/latest", nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    case HitKind::BtnOpenInfLinkGithub:
+        ShellExecuteW(nullptr, L"open", L"https://github.com/apoint123/inflink-rs/releases/latest", nullptr, nullptr, SW_SHOWNORMAL);
+        return;
     case HitKind::MediaSourceToggle: {
         const int idx = hit.payload;
         if (idx >= 0 && idx < static_cast<int>(m_ctx.mediaSources.size())) {
@@ -3329,12 +3924,12 @@ void SettingsWindow::HandleClick(const HitBox& hit) {
         if (m_ctx.onRefreshWeather) m_ctx.onRefreshWeather();
         return;
     case HitKind::BtnOpenRemindersDir: {
-        const std::wstring remFile = Config::ConfigDirectory() + L"\\reminders.json";
+        const std::wstring remFile = Config::DataDirectory() + L"\\reminders.json";
         if (GetFileAttributesW(remFile.c_str()) != INVALID_FILE_ATTRIBUTES) {
             const std::wstring args = L"/select,\"" + remFile + L"\"";
             ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
         } else {
-            const std::wstring dir = Config::ConfigDirectory();
+            const std::wstring dir = Config::DataDirectory();
             ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
         return;
@@ -3446,12 +4041,6 @@ void SettingsWindow::HandleClick(const HitBox& hit) {
         }
         return;
     }
-    case HitKind::BtnOpenConfigFile: {
-        Config::EnsureDefaultFileExists();
-        const std::wstring p = Config::ConfigFilePath();
-        ShellExecuteW(nullptr, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        return;
-    }
     case HitKind::BtnOpenLogDir: {
         const std::wstring dir = Log::LogDirectory();
         ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -3493,11 +4082,30 @@ LRESULT SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const bool active = (LOWORD(wp) != WA_INACTIVE);
         if (m_isActiveWindow != active) {
             m_isActiveWindow = active;
-            if (!active) EndEdit(true);
+            if (!active) {
+                EndEdit(true);
+            } else if (m_category == Category::Media) {
+                RefreshBetterNcmStatus();
+            }
             m_dirty = true;
         }
         return 0;
     }
+
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {
+            const bool isHandLink =
+                (m_hoveredKind == HitKind::BtnInstallBetterNcm ||
+                 m_hoveredKind == HitKind::BtnCancelBetterNcmDownload ||
+                 m_hoveredKind == HitKind::BtnLaunchBetterNcm ||
+                 m_hoveredKind == HitKind::BtnOpenBetterNcmGithub ||
+                 m_hoveredKind == HitKind::BtnOpenInfLinkGithub);
+            if (isHandLink) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+        }
+        break;
 
     case WM_SETTINGCHANGE:
         if (m_ctx.config && m_ctx.config->settingsTheme == 0) {
@@ -3743,6 +4351,15 @@ LRESULT SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Render();
         return 0;
 
+    case WM_APP_BETTERNCM_DL_PROGRESS:
+        RefreshBetterNcmStatus();
+        if (wp == 1 && g_betterNcmDl.state.load() == static_cast<int>(BetterNcmDlState::ReadyToLaunch)) {
+            LaunchBetterNcmInstaller();
+        }
+        m_dirty = true;
+        Render();
+        return 0;
+
     case WM_MOUSEWHEEL:
         if (m_confirmModal == ConfirmModalKind::None && m_maxScrollY > 0.5f) {
             const float notches = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wp)) / static_cast<float>(WHEEL_DELTA);
@@ -3887,6 +4504,9 @@ LRESULT SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NCDESTROY:
         if (g_pingFangDl.notifyHwnd.load() == hwnd) {
             g_pingFangDl.notifyHwnd.store(nullptr);
+        }
+        if (g_betterNcmDl.notifyHwnd.load() == hwnd) {
+            g_betterNcmDl.notifyHwnd.store(nullptr);
         }
         m_hwnd = nullptr;
         ReleaseAllResources();

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace yland {
 
@@ -377,6 +378,223 @@ void DrawCollapsedActivity(
         dc->PopLayer();
     } else {
         dc->PopAxisAlignedClip();
+    }
+}
+
+void DrawCollapsedIdleClock(
+    Renderer& renderer,
+    const D2D1_RECT_F& shapeRect,
+    const UiRenderState& state,
+    float alpha,
+    std::vector<HitTarget>& outHits
+) {
+    if (alpha <= 0.005f) {
+        return;
+    }
+
+    auto* dc = renderer.DC();
+    auto* dwrite = renderer.DWriteFactory();
+    if (!dc || !dwrite) {
+        return;
+    }
+
+    const float pillW = shapeRect.right - shapeRect.left;
+    const float pillH = shapeRect.bottom - shapeRect.top;
+    if (pillW < 40.0f || pillH < 16.0f) {
+        return;
+    }
+
+    const bool timerActive = (state.timerState == TimerState::Running || state.timerState == TimerState::Paused);
+    const bool showClock = state.showIdleClock;
+    if (!showClock && !timerActive) {
+        return;
+    }
+
+    const auto& fonts = renderer.Fonts();
+    const float refBarH = (state.metrics && state.metrics->barHeight > 12.0f)
+        ? state.metrics->barHeight
+        : 32.0f;
+    const float refCollapsedW = (state.metrics && state.metrics->collapsedWidth > 40.0f)
+        ? state.metrics->collapsedWidth
+        : pillW;
+
+    const float cx = (shapeRect.left + shapeRect.right) * 0.5f;
+    const float cy = (shapeRect.top + shapeRect.bottom) * 0.5f;
+    constexpr float kRingR = 7.4f;
+    constexpr float kRingStroke = 2.0f;
+    constexpr float kRingGap = 9.5f;
+
+    // Timer-only collapsed pill when user turned off idle clock
+    if (!showClock && timerActive) {
+        const uint64_t totalSec = (state.timerRemainingMs + 999ull) / 1000ull;
+        const uint64_t h = totalSec / 3600ull;
+        const uint64_t m = (totalSec % 3600ull) / 60ull;
+        const uint64_t s = totalSec % 60ull;
+        wchar_t tBuf[24]{};
+        if (h > 0) _snwprintf_s(tBuf, _TRUNCATE, L"%llu:%02llu:%02llu", h, m, s);
+        else _snwprintf_s(tBuf, _TRUNCATE, L"%02llu:%02llu", m, s);
+
+        IDWriteTextFormat* fmt = renderer.GetWidgetTextFormat(fonts.displayFamily, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.2f);
+        float textW = (h > 0) ? 58.0f : 41.0f;
+        if (fmt) {
+            Microsoft::WRL::ComPtr<IDWriteTextLayout> tl;
+            if (SUCCEEDED(dwrite->CreateTextLayout(tBuf, static_cast<UINT32>(wcslen(tBuf)), fmt, 160.0f, 32.0f, &tl)) && tl) {
+                if (fonts.tabularFigures) {
+                    tl->SetTypography(fonts.tabularFigures.Get(), DWRITE_TEXT_RANGE{ 0, static_cast<UINT32>(wcslen(tBuf)) });
+                }
+                DWRITE_TEXT_METRICS tm{};
+                if (SUCCEEDED(tl->GetMetrics(&tm))) {
+                    textW = tm.widthIncludingTrailingWhitespace;
+                }
+            }
+        }
+        const float groupW = kRingR * 2.0f + 7.5f + textW;
+        const float ringCx = cx - groupW * 0.5f + kRingR;
+        DrawIosTimerRing(renderer, ringCx, cy, kRingR, kRingStroke, state.timerRemainingFrac,
+                         state.timerState == TimerState::Paused, alpha);
+        outHits.push_back(HitTarget{
+            HitId::TimerIdleRing,
+            D2D1::RectF(ringCx - kRingR - 6.0f, shapeRect.top, ringCx + groupW + 6.0f, shapeRect.bottom),
+            false, -1
+        });
+        if (fmt) {
+            fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            DrawTextWithTypography(
+                dc, dwrite, tBuf, fmt, fonts.tabularFigures.Get(),
+                D2D1::RectF(ringCx + kRingR + 7.5f, shapeRect.top, shapeRect.right - 6.0f, shapeRect.bottom),
+                renderer.Brush(D2D1::ColorF(1.0f, 166.0f / 255.0f, 62.0f / 255.0f,
+                    (state.timerState == TimerState::Paused ? 0.65f : 0.96f) * alpha)).Get()
+            );
+            fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        }
+        return;
+    }
+
+    // Lock font size to nominal barHeight (~41% ink height fill, crisp iOS status-bar proportion)
+    // so hover/expand/dock springs never step DirectWrite sizes
+    float fontSize = std::clamp(refBarH * 0.55f, 12.5f, 20.0f);
+    const float maxUsableW = std::max(36.0f, refCollapsedW - 28.0f);
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t hhBuf[4]{};
+    wchar_t mmBuf[4]{};
+    _snwprintf_s(hhBuf, _TRUNCATE, L"%02u", st.wHour);
+    _snwprintf_s(mmBuf, _TRUNCATE, L"%02u", st.wMinute);
+
+    constexpr float kBoxW = 256.0f;
+    constexpr float kBoxH = 64.0f;
+
+    struct InkLayout {
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+        float left = 0.0f;
+        float right = 0.0f;
+        float top = 0.0f;
+        float bottom = 0.0f;
+        float width() const { return right - left; }
+        float centerY() const { return 0.5f * (top + bottom); }
+    };
+
+    auto buildInk = [&](IDWriteTextFormat* fmt, const wchar_t* text, UINT32 len) -> InkLayout {
+        InkLayout out{};
+        if (!fmt || !text || len == 0) {
+            return out;
+        }
+        if (FAILED(dwrite->CreateTextLayout(text, len, fmt, kBoxW, kBoxH, &out.layout)) || !out.layout) {
+            return out;
+        }
+        if (fonts.tabularFigures) {
+            out.layout->SetTypography(fonts.tabularFigures.Get(), DWRITE_TEXT_RANGE{ 0, len });
+        }
+        DWRITE_OVERHANG_METRICS om{};
+        if (FAILED(out.layout->GetOverhangMetrics(&om))) {
+            out.layout.Reset();
+            return out;
+        }
+        out.left = -om.left;
+        out.right = kBoxW + om.right;
+        out.top = -om.top;
+        out.bottom = kBoxH + om.bottom;
+        return out;
+    };
+
+    IDWriteTextFormat* clockFmt = renderer.GetWidgetTextFormat(
+        fonts.displayFamily, DWRITE_FONT_WEIGHT_SEMI_BOLD, fontSize
+    );
+    if (!clockFmt) {
+        return;
+    }
+
+    InkLayout hhInk = buildInk(clockFmt, hhBuf, 2);
+    InkLayout colonInk = buildInk(clockFmt, L":", 1);
+    InkLayout mmInk = buildInk(clockFmt, mmBuf, 2);
+    if (!hhInk.layout || !colonInk.layout || !mmInk.layout) {
+        return;
+    }
+
+    float colonGap = fontSize * 0.135f;
+    float timeW = hhInk.width() + colonGap + colonInk.width() + colonGap + mmInk.width();
+    if (timeW > maxUsableW && timeW > 1.0f) {
+        fontSize = std::max(10.0f, fontSize * (maxUsableW / timeW));
+        clockFmt = renderer.GetWidgetTextFormat(
+            fonts.displayFamily, DWRITE_FONT_WEIGHT_SEMI_BOLD, fontSize
+        );
+        if (!clockFmt) {
+            return;
+        }
+        hhInk = buildInk(clockFmt, hhBuf, 2);
+        colonInk = buildInk(clockFmt, L":", 1);
+        mmInk = buildInk(clockFmt, mmBuf, 2);
+        if (!hhInk.layout || !colonInk.layout || !mmInk.layout) {
+            return;
+        }
+        colonGap = fontSize * 0.135f;
+        timeW = hhInk.width() + colonGap + colonInk.width() + colonGap + mmInk.width();
+    }
+
+    // Use "00" ink vertical center so digit baseline never jitters across minutes
+    const InkLayout refInk = buildInk(clockFmt, L"00", 2);
+    const float digitCenterY = refInk.layout ? refInk.centerY() : hhInk.centerY();
+
+    const float groupW = timerActive ? (timeW + kRingGap + kRingR * 2.0f) : timeW;
+    float curX = cx - groupW * 0.5f;
+
+    auto digitBrush = renderer.Brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.94f * alpha));
+    dc->DrawTextLayout(
+        D2D1::Point2F(curX - hhInk.left, cy - digitCenterY),
+        hhInk.layout.Get(),
+        digitBrush.Get(),
+        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP
+    );
+    curX += hhInk.width() + colonGap;
+
+    // Optically center colon vertically on digit ink midpoint (iOS SF Pro style)
+    auto colonBrush = renderer.Brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.88f * alpha));
+    dc->DrawTextLayout(
+        D2D1::Point2F(curX - colonInk.left, cy - colonInk.centerY()),
+        colonInk.layout.Get(),
+        colonBrush.Get(),
+        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP
+    );
+    curX += colonInk.width() + colonGap;
+
+    dc->DrawTextLayout(
+        D2D1::Point2F(curX - mmInk.left, cy - digitCenterY),
+        mmInk.layout.Get(),
+        digitBrush.Get(),
+        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP
+    );
+
+    if (timerActive) {
+        const float ringCx = curX + mmInk.width() + kRingGap + kRingR;
+        DrawIosTimerRing(renderer, ringCx, cy, kRingR, kRingStroke,
+                         state.timerRemainingFrac, state.timerState == TimerState::Paused, alpha);
+        outHits.push_back(HitTarget{
+            HitId::TimerIdleRing,
+            D2D1::RectF(ringCx - kRingR - 6.0f, shapeRect.top, shapeRect.right, shapeRect.bottom),
+            false, -1
+        });
     }
 }
 

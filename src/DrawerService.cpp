@@ -11,8 +11,13 @@
 #include <shobjidl.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+#include <winrt/Windows.ApplicationModel.DataTransfer.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Storage.Streams.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -25,6 +30,10 @@ namespace yland {
 namespace {
 
 constexpr size_t kMaxRawPngBytes = 24u * 1024u * 1024u;
+constexpr size_t kMaxHistoryClips = 32u;
+constexpr size_t kMaxHistorySinglePngBytes = 8u * 1024u * 1024u;
+constexpr size_t kMaxHistoryRawPngTotalBytes = 32u * 1024u * 1024u;
+constexpr uint64_t kHistoryIdFlag = 0x4000000000000000ull;
 constexpr UINT kMaxThumbEdgePx = 144u;
 constexpr int64_t kTicksPerSec = 10000000LL;
 constexpr int64_t kJustNowTicks = 15LL * 60LL * kTicksPerSec;
@@ -32,6 +41,62 @@ constexpr int64_t kJustNowTicks = 15LL * 60LL * kTicksPerSec;
 UINT RegisterPngFormat() {
     static UINT fmt = RegisterClipboardFormatW(L"PNG");
     return fmt;
+}
+
+UINT RegisterExcludeMonitorFormat() {
+    static UINT fmt = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+    return fmt;
+}
+
+UINT RegisterCanIncludeHistoryFormat() {
+    static UINT fmt = RegisterClipboardFormatW(L"CanIncludeInHistory");
+    return fmt;
+}
+
+bool ShouldExcludeFromClipboardHistory() {
+    const UINT cfExclude = RegisterExcludeMonitorFormat();
+    if (cfExclude != 0 && IsClipboardFormatAvailable(cfExclude)) {
+        return true;
+    }
+    const UINT cfCanHist = RegisterCanIncludeHistoryFormat();
+    if (cfCanHist != 0 && IsClipboardFormatAvailable(cfCanHist)) {
+        if (HANDLE h = GetClipboardData(cfCanHist)) {
+            if (GlobalSize(h) >= sizeof(DWORD)) {
+                if (const auto* p = static_cast<const DWORD*>(GlobalLock(h))) {
+                    const DWORD allow = *p;
+                    GlobalUnlock(h);
+                    if (allow == 0) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool IsSameClipContent(const ClipboardEntry& a, const ClipboardEntry& b) {
+    if (a.kind == ClipContentKind::None || a.kind != b.kind) return false;
+    if (a.contentKey == 0 || a.contentKey != b.contentKey) return false;
+    if (a.kind == ClipContentKind::Text) return a.text == b.text;
+    return true;
+}
+
+bool IsPngSignature(const uint8_t* data, size_t size) {
+    static constexpr uint8_t kSig[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+    return data && size >= sizeof(kSig) && std::memcmp(data, kSig, sizeof(kSig)) == 0;
+}
+
+uint64_t ComputeBootUtcFileTimeTicks() {
+    const uint64_t nowTicks = ([]() {
+        FILETIME ft{};
+        GetSystemTimeAsFileTime(&ft);
+        return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | static_cast<uint64_t>(ft.dwLowDateTime);
+    })();
+    const uint64_t uptimeTicks = GetTickCount64() * 10000ull;
+    constexpr uint64_t kSlackTicks = 5ull * 10000000ull; // tolerate minor NTP adjustment around boot
+    if (nowTicks <= uptimeTicks + kSlackTicks) return 0;
+    return nowTicks - uptimeTicks - kSlackTicks;
 }
 
 std::wstring ToLowerStr(std::wstring s) {
@@ -570,6 +635,7 @@ void DrawerService::Start(
         }
         if (m_clipboardSync) {
             SyncSystemClipboard(m_hwnd);
+            StartWinHistoryImport();
         }
     }
 
@@ -577,7 +643,12 @@ void DrawerService::Start(
 }
 
 void DrawerService::Stop() {
+    StopWinHistoryImport();
     StopWatcherThread();
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_winHistStarted = false;
+    }
     if (m_hwnd && m_dropRegistered) {
         RevokeDragDrop(m_hwnd);
         m_dropRegistered = false;
@@ -613,7 +684,283 @@ void DrawerService::UpdateSettings(const std::wstring& drawerDir, const std::wst
     }
     if (clipEnabledNow && m_hwnd) {
         SyncSystemClipboard(m_hwnd);
+        StartWinHistoryImport();
     }
+}
+
+void DrawerService::StopWinHistoryImport() {
+    m_winHistStop.store(true);
+    if (m_winHistThread.joinable()) {
+        m_winHistThread.join();
+    }
+}
+
+void DrawerService::StartWinHistoryImport() {
+    bool shouldStart = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_winHistStarted && m_clipboardSync) {
+            m_winHistStarted = true;
+            shouldStart = true;
+        }
+    }
+    if (!shouldStart || !m_hwnd) return;
+
+    StopWinHistoryImport();
+    m_winHistStop.store(false);
+    HWND notifyHwnd = m_hwnd;
+
+    m_winHistThread = std::thread([this, notifyHwnd]() {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        struct ImportedItem {
+            ClipboardEntry entry;
+            std::vector<uint8_t> rawPng;
+        };
+        std::vector<ImportedItem> imported;
+
+        try {
+            using namespace winrt::Windows::ApplicationModel::DataTransfer;
+            using namespace winrt::Windows::Foundation;
+            using namespace winrt::Windows::Storage::Streams;
+
+            if (!m_winHistStop.load() && Clipboard::IsHistoryEnabled()) {
+                const uint64_t bootUtcTicks = ComputeBootUtcFileTimeTicks();
+                auto histOp = Clipboard::GetHistoryItemsAsync();
+                if (histOp.wait_for(std::chrono::milliseconds(2500)) == AsyncStatus::Completed) {
+                    auto res = histOp.GetResults();
+                    if (res && res.Status() == ClipboardHistoryItemsResultStatus::Success) {
+                        auto items = res.Items();
+                        const uint32_t cnt = items ? items.Size() : 0u;
+                        for (uint32_t i = 0; i < cnt && imported.size() < kMaxHistoryClips; ++i) {
+                            if (m_winHistStop.load()) break;
+                            auto it = items.GetAt(i);
+                            if (!it) continue;
+
+                            const uint64_t tsTicks = FileTimeToU64(winrt::clock::to_file_time(it.Timestamp()));
+                            if (bootUtcTicks > 0 && tsTicks < bootUtcTicks) {
+                                continue; // ignore items persisted/roamed from previous boots
+                            }
+
+                            auto content = it.Content();
+                            if (!content) continue;
+
+                            ImportedItem out{};
+                            out.entry.isPinned = false;
+                            out.entry.writeTimeTicks = tsTicks;
+
+                            bool got = false;
+                            if (content.Contains(StandardDataFormats::Bitmap())) {
+                                auto bmpOp = content.GetBitmapAsync();
+                                if (bmpOp.wait_for(std::chrono::milliseconds(1500)) == AsyncStatus::Completed) {
+                                    if (auto streamRef = bmpOp.GetResults()) {
+                                        auto openOp = streamRef.OpenReadAsync();
+                                        if (openOp.wait_for(std::chrono::milliseconds(1500)) == AsyncStatus::Completed) {
+                                            if (auto stream = openOp.GetResults()) {
+                                                const uint64_t sz64 = stream.Size();
+                                                if (sz64 > 0 && sz64 <= kMaxRawPngBytes) {
+                                                    const uint32_t sz = static_cast<uint32_t>(sz64);
+                                                    DataReader reader(stream);
+                                                    auto loadOp = reader.LoadAsync(sz);
+                                                    if (loadOp.wait_for(std::chrono::milliseconds(2000)) == AsyncStatus::Completed) {
+                                                        const uint32_t gotBytes = loadOp.GetResults();
+                                                        if (gotBytes > 0) {
+                                                            std::vector<uint8_t> raw(gotBytes);
+                                                            reader.ReadBytes(raw);
+                                                            std::shared_ptr<std::vector<uint8_t>> px;
+                                                            uint32_t w = 0, hPx = 0;
+                                                            if (DecodeMemoryImageToThumb(raw.data(), raw.size(), px, w, hPx)) {
+                                                                out.entry.kind = ClipContentKind::Image;
+                                                                out.entry.contentKey = HashClipThumb(px.get(), w, hPx);
+                                                                out.entry.thumbPixels = std::move(px);
+                                                                out.entry.thumbW = w;
+                                                                out.entry.thumbH = hPx;
+                                                                out.entry.imageVersion = m_nextImgVersion.fetch_add(1);
+                                                                if (IsPngSignature(raw.data(), raw.size()) &&
+                                                                    raw.size() <= kMaxHistorySinglePngBytes) {
+                                                                    out.rawPng = std::move(raw);
+                                                                } else {
+                                                                    Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+                                                                    Microsoft::WRL::ComPtr<IWICStream> wicStream;
+                                                                    Microsoft::WRL::ComPtr<IWICBitmapDecoder> dec;
+                                                                    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frm;
+                                                                    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) && wic &&
+                                                                        SUCCEEDED(wic->CreateStream(&wicStream)) && wicStream &&
+                                                                        SUCCEEDED(wicStream->InitializeFromMemory(raw.data(), static_cast<DWORD>(raw.size()))) &&
+                                                                        SUCCEEDED(wic->CreateDecoderFromStream(wicStream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &dec)) && dec &&
+                                                                        SUCCEEDED(dec->GetFrame(0, &frm)) && frm) {
+                                                                        std::vector<uint8_t> png;
+                                                                        if (EncodeWicSourceToPngBytes(wic.Get(), frm.Get(), png) &&
+                                                                            png.size() <= kMaxHistorySinglePngBytes) {
+                                                                            out.rawPng = std::move(png);
+                                                                        }
+                                                                    }
+                                                                }
+                                                                got = true;
+                                                            }
+                                                        }
+                                                    }
+                                                    reader.DetachStream();
+                                                }
+                                            }
+                                        } else {
+                                            openOp.Cancel();
+                                        }
+                                    }
+                                } else {
+                                    bmpOp.Cancel();
+                                }
+                            }
+
+                            if (!got && content.Contains(StandardDataFormats::Text())) {
+                                auto txtOp = content.GetTextAsync();
+                                if (txtOp.wait_for(std::chrono::milliseconds(1000)) == AsyncStatus::Completed) {
+                                    std::wstring txt = txtOp.GetResults().c_str();
+                                    if (txt.size() > 4096u) txt.resize(4096u);
+                                    txt = TrimWs(txt);
+                                    if (!txt.empty()) {
+                                        out.entry.kind = ClipContentKind::Text;
+                                        out.entry.contentKey = HashClipText(txt);
+                                        out.entry.text = std::move(txt);
+                                        got = true;
+                                    }
+                                } else {
+                                    txtOp.Cancel();
+                                }
+                            }
+
+                            if (got) {
+                                imported.push_back(std::move(out));
+                            }
+                        }
+                    }
+                } else {
+                    histOp.Cancel();
+                }
+            }
+        } catch (...) {
+            // Silently ignore if Clipboard History API is unavailable or restricted
+        }
+
+        if (!m_winHistStop.load() && !imported.empty()) {
+            size_t added = 0;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                for (auto it = imported.rbegin(); it != imported.rend(); ++it) {
+                    bool exists = false;
+                    for (const auto& ex : m_historyClips) {
+                        if (IsSameClipContent(ex, it->entry)) {
+                            exists = true;
+                            break;
+                        }
+                    }
+                    if (!exists) {
+                        it->entry.id = kHistoryIdFlag | (m_nextHistoryId++);
+                        it->entry.isPinned = false;
+                        const uint64_t assignedId = it->entry.id;
+                        m_historyClips.push_back(std::move(it->entry));
+                        if (!it->rawPng.empty()) {
+                            StoreHistoryRawPngLocked(assignedId, std::move(it->rawPng));
+                        }
+                        ++added;
+                    }
+                }
+                if (added > 0) {
+                    std::stable_sort(m_historyClips.begin(), m_historyClips.end(),
+                                     [](const ClipboardEntry& a, const ClipboardEntry& b) {
+                                         return a.writeTimeTicks > b.writeTimeTicks;
+                                     });
+                    TrimHistoryClipsLocked();
+                    ++m_version;
+                }
+            }
+            if (added > 0 && notifyHwnd && IsWindow(notifyHwnd)) {
+                PostMessageW(notifyHwnd, WM_APP_DRAWER_DIR, 0, 0);
+            }
+        }
+
+        winrt::uninit_apartment();
+    });
+}
+
+void DrawerService::EraseHistoryRawPngLocked(uint64_t id) {
+    for (auto it = m_historyRawPngs.begin(); it != m_historyRawPngs.end(); ++it) {
+        if (it->id == id) {
+            if (m_historyRawPngBytesTotal >= it->bytes.size()) {
+                m_historyRawPngBytesTotal -= it->bytes.size();
+            } else {
+                m_historyRawPngBytesTotal = 0;
+            }
+            m_historyRawPngs.erase(it);
+            return;
+        }
+    }
+}
+
+void DrawerService::StoreHistoryRawPngLocked(uint64_t id, std::vector<uint8_t> rawPng) {
+    if (id == 0 || rawPng.empty() || rawPng.size() > kMaxHistorySinglePngBytes) return;
+    EraseHistoryRawPngLocked(id);
+    while (!m_historyRawPngs.empty() &&
+           m_historyRawPngBytesTotal + rawPng.size() > kMaxHistoryRawPngTotalBytes) {
+        const size_t dropSz = m_historyRawPngs.front().bytes.size();
+        m_historyRawPngBytesTotal = (m_historyRawPngBytesTotal >= dropSz) ? (m_historyRawPngBytesTotal - dropSz) : 0;
+        m_historyRawPngs.erase(m_historyRawPngs.begin());
+    }
+    m_historyRawPngBytesTotal += rawPng.size();
+    m_historyRawPngs.push_back(RawPngSlot{ id, std::move(rawPng) });
+}
+
+bool DrawerService::FindHistoryRawPngLocked(uint64_t id, std::vector<uint8_t>& outPng) const {
+    outPng.clear();
+    for (const auto& slot : m_historyRawPngs) {
+        if (slot.id == id && !slot.bytes.empty()) {
+            outPng = slot.bytes;
+            return true;
+        }
+    }
+    return false;
+}
+
+void DrawerService::TrimHistoryClipsLocked() {
+    while (m_historyClips.size() > kMaxHistoryClips) {
+        const uint64_t dropId = m_historyClips.back().id;
+        m_historyClips.pop_back();
+        EraseHistoryRawPngLocked(dropId);
+    }
+}
+
+void DrawerService::UpsertHistoryClipLocked(ClipboardEntry entry, std::vector<uint8_t> rawPng, bool fromLiveEvent) {
+    if (entry.kind == ClipContentKind::None || entry.contentKey == 0) return;
+
+    for (size_t i = 0; i < m_historyClips.size(); ++i) {
+        if (IsSameClipContent(m_historyClips[i], entry)) {
+            if (!fromLiveEvent) {
+                return;
+            }
+            ClipboardEntry existing = std::move(m_historyClips[i]);
+            m_historyClips.erase(m_historyClips.begin() + static_cast<ptrdiff_t>(i));
+            existing.writeTimeTicks = entry.writeTimeTicks;
+            if (existing.kind == ClipContentKind::Image && entry.thumbPixels) {
+                existing.thumbPixels = std::move(entry.thumbPixels);
+                existing.thumbW = entry.thumbW;
+                existing.thumbH = entry.thumbH;
+                existing.imageVersion = entry.imageVersion;
+            }
+            if (!rawPng.empty()) {
+                StoreHistoryRawPngLocked(existing.id, std::move(rawPng));
+            }
+            m_historyClips.insert(m_historyClips.begin(), std::move(existing));
+            return;
+        }
+    }
+
+    entry.id = kHistoryIdFlag | (m_nextHistoryId++);
+    entry.isPinned = false;
+    const uint64_t assignedId = entry.id;
+    m_historyClips.insert(m_historyClips.begin(), std::move(entry));
+    if (!rawPng.empty()) {
+        StoreHistoryRawPngLocked(assignedId, std::move(rawPng));
+    }
+    TrimHistoryClipsLocked();
 }
 
 void DrawerService::EnsureDirectoriesExistLocked() {
@@ -1157,12 +1504,18 @@ bool DrawerService::SyncSystemClipboard(HWND hwnd) {
     if (!syncOn) return true;
 
     const DWORD seq = GetClipboardSequenceNumber();
-    if (seq != 0 && seq == m_lastSelfClipSeq.load()) {
+    if (seq != 0 && (seq == m_lastSelfClipSeq.load() || seq == m_lastSyncedClipSeq.load())) {
         return true;
     }
 
     if (!OpenClipboard(hwnd)) {
         return false; // momentarily locked by another app; caller retries after 40ms
+    }
+
+    if (ShouldExcludeFromClipboardHistory()) {
+        CloseClipboard();
+        m_lastSyncedClipSeq.store(seq);
+        return true;
     }
 
     ClipboardEntry nextLive{};
@@ -1185,7 +1538,6 @@ bool DrawerService::SyncSystemClipboard(HWND hwnd) {
                     std::shared_ptr<std::vector<uint8_t>> px;
                     uint32_t w = 0, hPx = 0;
                     if (DecodeMemoryImageToThumb(capturedPngBytes.data(), capturedPngBytes.size(), px, w, hPx)) {
-                        nextLive.id = 1;
                         nextLive.kind = ClipContentKind::Image;
                         nextLive.contentKey = HashClipThumb(px.get(), w, hPx);
                         nextLive.thumbPixels = std::move(px);
@@ -1212,7 +1564,6 @@ bool DrawerService::SyncSystemClipboard(HWND hwnd) {
                         std::shared_ptr<std::vector<uint8_t>> px;
                         uint32_t w = 0, hPx = 0;
                         if (DecodeMemoryImageToThumb(capturedPngBytes.data(), capturedPngBytes.size(), px, w, hPx)) {
-                            nextLive.id = 1;
                             nextLive.kind = ClipContentKind::Image;
                             nextLive.contentKey = HashClipThumb(px.get(), w, hPx);
                             nextLive.thumbPixels = std::move(px);
@@ -1237,17 +1588,32 @@ bool DrawerService::SyncSystemClipboard(HWND hwnd) {
                     if (DragQueryFileW(hDrop, 0, pBuf, MAX_PATH) > 0) {
                         const std::wstring fp(pBuf);
                         if (IsImageExt(ExtractExtensionLower(fp))) {
-                            if (ReadFileBytes(fp, kMaxRawPngBytes, capturedPngBytes)) {
+                            std::vector<uint8_t> fileBytes;
+                            if (ReadFileBytes(fp, kMaxRawPngBytes, fileBytes)) {
                                 std::shared_ptr<std::vector<uint8_t>> px;
                                 uint32_t w = 0, hPx = 0;
-                                if (DecodeMemoryImageToThumb(capturedPngBytes.data(), capturedPngBytes.size(), px, w, hPx)) {
-                                    nextLive.id = 1;
+                                if (DecodeMemoryImageToThumb(fileBytes.data(), fileBytes.size(), px, w, hPx)) {
                                     nextLive.kind = ClipContentKind::Image;
                                     nextLive.contentKey = HashClipThumb(px.get(), w, hPx);
                                     nextLive.thumbPixels = std::move(px);
                                     nextLive.thumbW = w;
                                     nextLive.thumbH = hPx;
                                     nextLive.imageVersion = m_nextImgVersion.fetch_add(1);
+                                    if (IsPngSignature(fileBytes.data(), fileBytes.size())) {
+                                        capturedPngBytes = std::move(fileBytes);
+                                    } else {
+                                        Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+                                        Microsoft::WRL::ComPtr<IWICStream> wicStream;
+                                        Microsoft::WRL::ComPtr<IWICBitmapDecoder> dec;
+                                        Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frm;
+                                        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) && wic &&
+                                            SUCCEEDED(wic->CreateStream(&wicStream)) && wicStream &&
+                                            SUCCEEDED(wicStream->InitializeFromMemory(fileBytes.data(), static_cast<DWORD>(fileBytes.size()))) &&
+                                            SUCCEEDED(wic->CreateDecoderFromStream(wicStream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &dec)) && dec &&
+                                            SUCCEEDED(dec->GetFrame(0, &frm)) && frm) {
+                                            EncodeWicSourceToPngBytes(wic.Get(), frm.Get(), capturedPngBytes);
+                                        }
+                                    }
                                     found = true;
                                 }
                             }
@@ -1269,7 +1635,6 @@ bool DrawerService::SyncSystemClipboard(HWND hwnd) {
                 std::wstring txt = TrimWs(std::wstring(raw, len));
                 GlobalUnlock(h);
                 if (!txt.empty()) {
-                    nextLive.id = 1;
                     nextLive.kind = ClipContentKind::Text;
                     nextLive.contentKey = HashClipText(txt);
                     nextLive.text = std::move(txt);
@@ -1280,34 +1645,44 @@ bool DrawerService::SyncSystemClipboard(HWND hwnd) {
     }
 
     CloseClipboard();
+    m_lastSyncedClipSeq.store(seq);
 
-    {
+    if (found) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_liveClip = std::move(nextLive);
+        UpsertHistoryClipLocked(std::move(nextLive), std::move(capturedPngBytes), true);
         ++m_version;
     }
     return true;
 }
 
-bool DrawerService::PinLiveClipboard() {
-    ClipboardEntry liveCopy;
+bool DrawerService::PinClipboardItem(uint64_t id) {
+    ClipboardEntry targetCopy;
+    std::vector<uint8_t> cachedPng;
+    bool isTopLive = false;
     std::wstring pinDir;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        liveCopy = m_liveClip;
+        for (size_t i = 0; i < m_historyClips.size(); ++i) {
+            if (m_historyClips[i].id == id) {
+                targetCopy = m_historyClips[i];
+                isTopLive = (i == 0);
+                FindHistoryRawPngLocked(id, cachedPng);
+                break;
+            }
+        }
         pinDir = m_pinDir;
         EnsureDirectoriesExistLocked();
     }
-    if (pinDir.empty() || liveCopy.kind == ClipContentKind::None) {
+    if (pinDir.empty() || targetCopy.kind == ClipContentKind::None) {
         return false;
     }
 
-    if (liveCopy.kind == ClipContentKind::Text && !liveCopy.text.empty()) {
+    if (targetCopy.kind == ClipContentKind::Text && !targetCopy.text.empty()) {
         // Avoid duplicating identical already-pinned text
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             for (const auto& p : m_pinnedClips) {
-                if (p.kind == ClipContentKind::Text && p.text == liveCopy.text) {
+                if (p.kind == ClipContentKind::Text && p.text == targetCopy.text) {
                     return true;
                 }
             }
@@ -1315,64 +1690,66 @@ bool DrawerService::PinLiveClipboard() {
         wchar_t fname[64]{};
         _snwprintf_s(fname, _TRUNCATE, L"pin_%llu.txt", static_cast<unsigned long long>(GetTickCount64()));
         const std::wstring dest = MakeUniqueDestPath(pinDir, fname);
-        if (!WriteTextFileUtf8(dest, liveCopy.text)) return false;
+        if (!WriteTextFileUtf8(dest, targetCopy.text)) return false;
         RefreshDirectories();
         return true;
     }
 
-    if (liveCopy.kind == ClipContentKind::Image && m_hwnd) {
-        // Re-read raw PNG/DIB bytes directly from clipboard (keeps unpinned images out of memory cache)
-        std::vector<uint8_t> pngBytes;
-        if (OpenClipboard(m_hwnd)) {
-            const UINT cfPng = RegisterPngFormat();
-            if (cfPng != 0 && IsClipboardFormatAvailable(cfPng)) {
-                if (HANDLE h = GetClipboardData(cfPng)) {
-                    const SIZE_T sz = GlobalSize(h);
-                    if (sz > 0 && sz <= kMaxRawPngBytes) {
-                        if (const void* p = GlobalLock(h)) {
-                            pngBytes.resize(sz);
-                            std::memcpy(pngBytes.data(), p, sz);
+    if (targetCopy.kind == ClipContentKind::Image) {
+        std::vector<uint8_t> pngBytes = std::move(cachedPng);
+        if (pngBytes.empty() && isTopLive && m_hwnd) {
+            // Re-read raw PNG/DIB bytes from live system clipboard if top item wasn't cached in RAM
+            if (OpenClipboard(m_hwnd)) {
+                const UINT cfPng = RegisterPngFormat();
+                if (cfPng != 0 && IsClipboardFormatAvailable(cfPng)) {
+                    if (HANDLE h = GetClipboardData(cfPng)) {
+                        const SIZE_T sz = GlobalSize(h);
+                        if (sz > 0 && sz <= kMaxRawPngBytes) {
+                            if (const void* p = GlobalLock(h)) {
+                                pngBytes.resize(sz);
+                                std::memcpy(pngBytes.data(), p, sz);
+                                GlobalUnlock(h);
+                            }
+                        }
+                    }
+                }
+                if (pngBytes.empty() && (IsClipboardFormatAvailable(CF_DIBV5) || IsClipboardFormatAvailable(CF_DIB))) {
+                    const UINT cf = IsClipboardFormatAvailable(CF_DIBV5) ? CF_DIBV5 : CF_DIB;
+                    if (HANDLE h = GetClipboardData(cf)) {
+                        const SIZE_T sz = GlobalSize(h);
+                        if (sz >= sizeof(BITMAPINFOHEADER) && sz <= 64u * 1024u * 1024u) {
+                            if (const void* p = GlobalLock(h)) {
+                                DecodeDibToPngBytes(p, sz, pngBytes);
+                                GlobalUnlock(h);
+                            }
+                        }
+                    }
+                }
+                if (pngBytes.empty() && IsClipboardFormatAvailable(CF_HDROP)) {
+                    if (HANDLE h = GetClipboardData(CF_HDROP)) {
+                        if (auto hDrop = static_cast<HDROP>(GlobalLock(h))) {
+                            wchar_t pBuf[MAX_PATH]{};
+                            if (DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0) == 1 &&
+                                DragQueryFileW(hDrop, 0, pBuf, MAX_PATH) > 0 &&
+                                IsImageExt(ExtractExtensionLower(pBuf))) {
+                                ReadFileBytes(pBuf, kMaxRawPngBytes, pngBytes);
+                            }
                             GlobalUnlock(h);
                         }
                     }
                 }
+                CloseClipboard();
             }
-            if (pngBytes.empty() && (IsClipboardFormatAvailable(CF_DIBV5) || IsClipboardFormatAvailable(CF_DIB))) {
-                const UINT cf = IsClipboardFormatAvailable(CF_DIBV5) ? CF_DIBV5 : CF_DIB;
-                if (HANDLE h = GetClipboardData(cf)) {
-                    const SIZE_T sz = GlobalSize(h);
-                    if (sz >= sizeof(BITMAPINFOHEADER) && sz <= 64u * 1024u * 1024u) {
-                        if (const void* p = GlobalLock(h)) {
-                            DecodeDibToPngBytes(p, sz, pngBytes);
-                            GlobalUnlock(h);
-                        }
-                    }
-                }
-            }
-            if (pngBytes.empty() && IsClipboardFormatAvailable(CF_HDROP)) {
-                if (HANDLE h = GetClipboardData(CF_HDROP)) {
-                    if (auto hDrop = static_cast<HDROP>(GlobalLock(h))) {
-                        wchar_t pBuf[MAX_PATH]{};
-                        if (DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0) == 1 &&
-                            DragQueryFileW(hDrop, 0, pBuf, MAX_PATH) > 0 &&
-                            IsImageExt(ExtractExtensionLower(pBuf))) {
-                            ReadFileBytes(pBuf, kMaxRawPngBytes, pngBytes);
-                        }
-                        GlobalUnlock(h);
-                    }
-                }
-            }
-            CloseClipboard();
         }
-        if (pngBytes.empty() && liveCopy.thumbPixels && liveCopy.thumbW > 0 && liveCopy.thumbH > 0) {
-            // Fallback: encode thumbnail only if source clipboard was cleared before pin click
+        if (pngBytes.empty() && targetCopy.thumbPixels && targetCopy.thumbW > 0 && targetCopy.thumbH > 0) {
+            // Fallback: encode thumbnail if raw buffer was evicted under memory budget
             Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
             if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) && wic) {
                 Microsoft::WRL::ComPtr<IWICBitmap> bmp;
                 if (SUCCEEDED(wic->CreateBitmapFromMemory(
-                        liveCopy.thumbW, liveCopy.thumbH, GUID_WICPixelFormat32bppPBGRA,
-                        liveCopy.thumbW * 4u, static_cast<UINT>(liveCopy.thumbPixels->size()),
-                        liveCopy.thumbPixels->data(), &bmp)) && bmp) {
+                        targetCopy.thumbW, targetCopy.thumbH, GUID_WICPixelFormat32bppPBGRA,
+                        targetCopy.thumbW * 4u, static_cast<UINT>(targetCopy.thumbPixels->size()),
+                        targetCopy.thumbPixels->data(), &bmp)) && bmp) {
                     EncodeWicSourceToPngBytes(wic.Get(), bmp.Get(), pngBytes);
                 }
             }
@@ -1381,7 +1758,7 @@ bool DrawerService::PinLiveClipboard() {
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 for (const auto& p : m_pinnedClips) {
-                    if (p.kind == ClipContentKind::Image && liveCopy.contentKey != 0 && p.contentKey == liveCopy.contentKey) {
+                    if (p.kind == ClipContentKind::Image && targetCopy.contentKey != 0 && p.contentKey == targetCopy.contentKey) {
                         return true;
                     }
                 }
@@ -1392,8 +1769,8 @@ bool DrawerService::PinLiveClipboard() {
             if (!SavePngBytesToFile(pngBytes.data(), pngBytes.size(), dest)) return false;
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
-                m_lastPinnedLiveImgVer = liveCopy.imageVersion;
-                m_lastPinnedImgContentKey = liveCopy.contentKey;
+                m_lastPinnedLiveImgVer = targetCopy.imageVersion;
+                m_lastPinnedImgContentKey = targetCopy.contentKey;
                 m_lastPinnedImgPathLower = ToLowerStr(dest);
             }
             RefreshDirectories();
@@ -1473,15 +1850,39 @@ int DrawerService::ClearAllPinnedClips() {
     return count;
 }
 
-bool DrawerService::CopyClipboardItemToSystem(HWND hwnd, uint64_t id) {
-    ClipboardEntry target;
-    bool found = false;
+int DrawerService::ClearAllClipboard() {
+    // Only clear unpinned in-memory history; pinned items persist until manually unpinned
+    int histRemoved = 0;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (id == 1 && m_liveClip.kind != ClipContentKind::None) {
-            target = m_liveClip;
-            found = true;
-        } else {
+        histRemoved = static_cast<int>(m_historyClips.size());
+        m_historyClips.clear();
+        m_historyRawPngs.clear();
+        m_historyRawPngBytesTotal = 0;
+        // Prevent the item currently on the OS clipboard from re-appearing until user copies again
+        m_lastSyncedClipSeq.store(GetClipboardSequenceNumber());
+        ++m_version;
+    }
+    return histRemoved;
+}
+
+bool DrawerService::CopyClipboardItemToSystem(HWND hwnd, uint64_t id) {
+    ClipboardEntry target;
+    std::vector<uint8_t> cachedPng;
+    bool found = false;
+    bool isTopHistory = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (size_t i = 0; i < m_historyClips.size(); ++i) {
+            if (m_historyClips[i].id == id) {
+                target = m_historyClips[i];
+                isTopHistory = (i == 0);
+                FindHistoryRawPngLocked(id, cachedPng);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
             for (const auto& p : m_pinnedClips) {
                 if (p.id == id) {
                     target = p;
@@ -1492,8 +1893,9 @@ bool DrawerService::CopyClipboardItemToSystem(HWND hwnd, uint64_t id) {
         }
     }
     if (!found) return false;
-    if (target.id == 1 && !target.isPinned) {
-        return true; // live clipboard is already on the system clipboard
+    if (isTopHistory && !target.isPinned &&
+        GetClipboardSequenceNumber() == m_lastSyncedClipSeq.load()) {
+        return true; // top history item is already on the system clipboard
     }
 
     if (!OpenClipboard(hwnd)) return false;
@@ -1510,9 +1912,24 @@ bool DrawerService::CopyClipboardItemToSystem(HWND hwnd, uint64_t id) {
             }
             if (!ok) GlobalFree(hMem);
         }
-    } else if (target.kind == ClipContentKind::Image && !target.pinnedFilePath.empty()) {
-        std::vector<uint8_t> png;
-        if (ReadFileBytes(target.pinnedFilePath, kMaxRawPngBytes, png)) {
+    } else if (target.kind == ClipContentKind::Image) {
+        std::vector<uint8_t> png = std::move(cachedPng);
+        if (png.empty() && !target.pinnedFilePath.empty()) {
+            ReadFileBytes(target.pinnedFilePath, kMaxRawPngBytes, png);
+        }
+        if (png.empty() && target.thumbPixels && target.thumbW > 0 && target.thumbH > 0) {
+            Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+            if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) && wic) {
+                Microsoft::WRL::ComPtr<IWICBitmap> bmp;
+                if (SUCCEEDED(wic->CreateBitmapFromMemory(
+                        target.thumbW, target.thumbH, GUID_WICPixelFormat32bppPBGRA,
+                        target.thumbW * 4u, static_cast<UINT>(target.thumbPixels->size()),
+                        target.thumbPixels->data(), &bmp)) && bmp) {
+                    EncodeWicSourceToPngBytes(wic.Get(), bmp.Get(), png);
+                }
+            }
+        }
+        if (!png.empty()) {
             const UINT cfPng = RegisterPngFormat();
             if (cfPng != 0) {
                 if (HGLOBAL hPng = GlobalAlloc(GMEM_MOVEABLE, png.size())) {
@@ -1550,28 +1967,14 @@ bool DrawerService::CopyClipboardItemToSystem(HWND hwnd, uint64_t id) {
 
     CloseClipboard();
     if (ok) {
-        m_lastSelfClipSeq.store(GetClipboardSequenceNumber());
-        if (target.isPinned) {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_liveClip.id = 1;
-            m_liveClip.kind = target.kind;
-            m_liveClip.isPinned = false;
-            m_liveClip.contentKey = target.contentKey;
-            m_liveClip.writeTimeTicks = NowFileTimeU64();
-            if (target.kind == ClipContentKind::Text) {
-                m_liveClip.text = target.text;
-                m_liveClip.thumbPixels.reset();
-                m_liveClip.thumbW = 0;
-                m_liveClip.thumbH = 0;
-            } else {
-                m_liveClip.text.clear();
-                m_liveClip.thumbPixels = target.thumbPixels;
-                m_liveClip.thumbW = target.thumbW;
-                m_liveClip.thumbH = target.thumbH;
-                m_liveClip.imageVersion = m_nextImgVersion.fetch_add(1);
-            }
-            ++m_version;
-        }
+        const DWORD newSeq = GetClipboardSequenceNumber();
+        m_lastSelfClipSeq.store(newSeq);
+        m_lastSyncedClipSeq.store(newSeq);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        target.writeTimeTicks = NowFileTimeU64();
+        target.isPinned = false;
+        UpsertHistoryClipLocked(std::move(target), {}, true);
+        ++m_version;
     }
     return ok;
 }
@@ -1618,10 +2021,14 @@ bool DrawerService::StartClipDragOut(uint64_t id) {
     bool found = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (id == 1 && m_liveClip.kind != ClipContentKind::None) {
-            target = m_liveClip;
-            found = true;
-        } else {
+        for (const auto& h : m_historyClips) {
+            if (h.id == id) {
+                target = h;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
             for (const auto& p : m_pinnedClips) {
                 if (p.id == id) {
                     target = p;
@@ -1656,19 +2063,8 @@ DrawerSnapshot DrawerService::GetSnapshot() const {
     snap.drawerDir = m_drawerDir;
     snap.pinDir = m_pinDir;
     snap.files = m_files;
-    snap.liveClip = m_liveClip;
+    snap.historyClips = m_historyClips;
     snap.pinnedClips = m_pinnedClips;
-    if (m_liveClip.kind != ClipContentKind::None && m_liveClip.contentKey != 0) {
-        for (const auto& p : m_pinnedClips) {
-            if (p.kind == m_liveClip.kind && p.contentKey == m_liveClip.contentKey) {
-                if (m_liveClip.kind != ClipContentKind::Text || p.text == m_liveClip.text) {
-                    snap.liveIsAlreadyPinned = true;
-                    snap.liveMatchedPinnedId = p.id;
-                    break;
-                }
-            }
-        }
-    }
     return snap;
 }
 

@@ -16,12 +16,13 @@ struct AppConfig {
     int collapsedWidth = 156;
     int collapsedHeight = 0; // 0 = auto detect MyFinderApp height
     int expandedWidth = 480;
-    int expandedHeight = 148;
+    int expandedHeight = 160;
     bool hoverExpand = true;
     int hoverDelayMs = 280;
     int collapseDelayMs = 450;
 
     // [behavior]
+    bool showIdleClock = true;
     bool hideInFullscreen = true;
     bool enableNotifications = true;
     bool enableSystemHud = true;
@@ -50,12 +51,14 @@ struct AppConfig {
     // [drawer]
     bool drawerAutoOpenPage = true;
     bool enableClipboardSync = true;
-    std::wstring drawerFolderPath;       // empty = %APPDATA%\Wacove\Drawer
-    std::wstring clipboardPinFolderPath; // empty = %APPDATA%\Wacove\ClipboardPins
+    std::wstring drawerFolderPath;       // empty = %LOCALAPPDATA%\Wacove\data\Drawer
+    std::wstring clipboardPinFolderPath; // empty = %LOCALAPPDATA%\Wacove\data\ClipboardPins
 };
 
 class Config {
 public:
+    static std::wstring AppDataRootDirectory();
+    static std::wstring DataDirectory();
     static std::wstring ConfigDirectory();
     static std::wstring ConfigFilePath();
     static std::wstring DefaultDrawerDirectory();

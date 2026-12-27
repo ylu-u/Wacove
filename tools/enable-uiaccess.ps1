@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     Can be run from either a standard user PowerShell or an Administrator PowerShell:
-      1. Builds Wacove & WacoveDropHelper with -DWACOVE_UIACCESS=ON into an isolated build-uiaccess\ directory.
+      1. Builds Wacove & WacoveDropHelper with -DWACOVE_UIACCESS=ON into build\.
       2. Auto-elevates (if needed) ONLY for stopping any running instances, ensuring the
          local code-signing certificate is trusted in LocalMachine\Root & TrustedPublisher,
          signing both executables with signtool.exe, and copying them to C:\Program Files\Wacove\.
@@ -169,15 +169,15 @@ $isAdmin = Test-IsAdministrator
 
 Push-Location $repoRoot
 try {
-    $buildArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $repoRoot "build.ps1"), "-UIAccess", "-BuildDir", "build-uiaccess")
+    $buildArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $repoRoot "build.ps1"), "-UIAccess", "-BuildDir", "build")
     if ($Clean) { $buildArgs += "-Clean" }
-    Write-Host "[1/3] Building Wacove (Band 2 / UIAccess, Clean=$Clean) in build-uiaccess\..."
+    Write-Host "[1/3] Building Wacove (Band 2 / UIAccess, Clean=$Clean) in build\..."
     & powershell.exe @buildArgs
     if ($LASTEXITCODE -ne 0) {
         throw "UIAccess build failed with exit code $LASTEXITCODE."
     }
 
-    $exePath = Join-Path $repoRoot "build-uiaccess\Wacove.exe"
+    $exePath = Join-Path $repoRoot "build\Wacove.exe"
     if (-not (Test-Path $exePath)) {
         throw "Built executable not found at $exePath"
     }

@@ -83,31 +83,109 @@ std::wstring SerializeBlockedMediaApps(const std::vector<BlockedMediaAppEntry>& 
     return out;
 }
 
+void MoveFileNoOverwrite(const std::wstring& src, const std::wstring& dst) {
+    if (GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    if (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    if (!MoveFileExW(src.c_str(), dst.c_str(), 0)) {
+        if (CopyFileW(src.c_str(), dst.c_str(), TRUE)) {
+            DeleteFileW(src.c_str());
+        }
+    }
+}
+
+void MoveDirectoryContentsNoOverwrite(const std::wstring& srcDir, const std::wstring& dstDir) {
+    const DWORD srcAttr = GetFileAttributesW(srcDir.c_str());
+    if (srcAttr == INVALID_FILE_ATTRIBUTES || (srcAttr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return;
+    }
+    SHCreateDirectoryExW(nullptr, dstDir.c_str(), nullptr);
+
+    WIN32_FIND_DATAW fd{};
+    const std::wstring pattern = srcDir + L"\\*";
+    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+            continue;
+        }
+        const std::wstring subSrc = srcDir + L"\\" + fd.cFileName;
+        const std::wstring subDst = dstDir + L"\\" + fd.cFileName;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            MoveDirectoryContentsNoOverwrite(subSrc, subDst);
+            RemoveDirectoryW(subSrc.c_str());
+        } else {
+            MoveFileNoOverwrite(subSrc, subDst);
+        }
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+    RemoveDirectoryW(srcDir.c_str());
+}
+
+void EnsureStorageMigrated(const std::wstring& rootDir) {
+    static bool s_migrated = false;
+    if (s_migrated) {
+        return;
+    }
+    s_migrated = true;
+
+    const std::wstring cfgDir = rootDir + L"\\config";
+    const std::wstring dataDir = rootDir + L"\\data";
+    CreateDirectoryW(cfgDir.c_str(), nullptr);
+    CreateDirectoryW(dataDir.c_str(), nullptr);
+
+    PWSTR roamingBase = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &roamingBase)) && roamingBase) {
+        const std::wstring base(roamingBase);
+        CoTaskMemFree(roamingBase);
+
+        // Migrate previous Roaming\Wacove layout into unified LocalAppData\Wacove\{config,data}
+        const std::wstring oldWacove = base + L"\\Wacove";
+        if (GetFileAttributesW(oldWacove.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            MoveFileNoOverwrite(oldWacove + L"\\config.ini", cfgDir + L"\\config.ini");
+            MoveFileNoOverwrite(oldWacove + L"\\reminders.json", dataDir + L"\\reminders.json");
+            MoveDirectoryContentsNoOverwrite(oldWacove + L"\\Drawer", dataDir + L"\\Drawer");
+            MoveDirectoryContentsNoOverwrite(oldWacove + L"\\ClipboardPins", dataDir + L"\\ClipboardPins");
+            RemoveDirectoryW(oldWacove.c_str());
+        }
+
+        // One-time non-destructive migration from legacy Roaming\YLand (never overwrites existing Wacove files)
+        const std::wstring legacyYLand = base + L"\\YLand";
+        if (GetFileAttributesW(legacyYLand.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            CopyFileW((legacyYLand + L"\\config.ini").c_str(), (cfgDir + L"\\config.ini").c_str(), TRUE);
+            CopyFileW((legacyYLand + L"\\reminders.json").c_str(), (dataDir + L"\\reminders.json").c_str(), TRUE);
+        }
+    }
+}
+
 } // namespace
 
-std::wstring Config::ConfigDirectory() {
-    PWSTR appData = nullptr;
-    std::wstring dir = L".";
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appData)) && appData) {
-        const std::wstring base(appData);
-        dir = base + L"\\Wacove";
-        CreateDirectoryW(dir.c_str(), nullptr);
-
-        // One-time seamless migration from legacy YLand data directory (never overwrites existing Wacove files)
-        const std::wstring legacyDir = base + L"\\YLand";
-        const wchar_t* migrateFiles[2] = { L"\\config.ini", L"\\reminders.json" };
-        for (const wchar_t* rel : migrateFiles) {
-            const std::wstring src = legacyDir + rel;
-            const std::wstring dst = dir + rel;
-            if (GetFileAttributesW(src.c_str()) != INVALID_FILE_ATTRIBUTES &&
-                GetFileAttributesW(dst.c_str()) == INVALID_FILE_ATTRIBUTES) {
-                CopyFileW(src.c_str(), dst.c_str(), TRUE);
-            }
-        }
-        CoTaskMemFree(appData);
-    } else {
-        CreateDirectoryW(dir.c_str(), nullptr);
+std::wstring Config::AppDataRootDirectory() {
+    std::wstring root = L".";
+    PWSTR localAppData = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData)) && localAppData) {
+        root = std::wstring(localAppData) + L"\\Wacove";
+        CoTaskMemFree(localAppData);
     }
+    CreateDirectoryW(root.c_str(), nullptr);
+    EnsureStorageMigrated(root);
+    return root;
+}
+
+std::wstring Config::DataDirectory() {
+    const std::wstring dir = AppDataRootDirectory() + L"\\data";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+std::wstring Config::ConfigDirectory() {
+    const std::wstring dir = AppDataRootDirectory() + L"\\config";
+    CreateDirectoryW(dir.c_str(), nullptr);
     return dir;
 }
 
@@ -116,13 +194,13 @@ std::wstring Config::ConfigFilePath() {
 }
 
 std::wstring Config::DefaultDrawerDirectory() {
-    const std::wstring dir = ConfigDirectory() + L"\\Drawer";
+    const std::wstring dir = DataDirectory() + L"\\Drawer";
     CreateDirectoryW(dir.c_str(), nullptr);
     return dir;
 }
 
 std::wstring Config::DefaultClipboardPinDirectory() {
-    const std::wstring dir = ConfigDirectory() + L"\\ClipboardPins";
+    const std::wstring dir = DataDirectory() + L"\\ClipboardPins";
     CreateDirectoryW(dir.c_str(), nullptr);
     return dir;
 }
@@ -159,12 +237,13 @@ void Config::EnsureDefaultFileExists() {
         "collapsed_width=156\r\n"
         "collapsed_height=0\r\n"
         "expanded_width=480\r\n"
-        "expanded_height=148\r\n"
+        "expanded_height=160\r\n"
         "hover_expand=1\r\n"
         "hover_delay_ms=280\r\n"
         "collapse_delay_ms=450\r\n"
         "\r\n"
         "[behavior]\r\n"
+        "show_idle_clock=1\r\n"
         "hide_in_fullscreen=1\r\n"
         "enable_notifications=1\r\n"
         "enable_system_hud=1\r\n"
@@ -219,8 +298,8 @@ AppConfig Config::Load() {
         static_cast<int>(GetPrivateProfileIntW(L"notch", L"expanded_width", 480, path.c_str())),
         380, 900);
     cfg.expandedHeight = std::clamp(
-        static_cast<int>(GetPrivateProfileIntW(L"notch", L"expanded_height", 148, path.c_str())),
-        120, 360);
+        static_cast<int>(GetPrivateProfileIntW(L"notch", L"expanded_height", 160, path.c_str())),
+        152, 360);
     cfg.hoverExpand = GetPrivateProfileIntW(L"notch", L"hover_expand", 1, path.c_str()) != 0;
     cfg.hoverDelayMs = std::clamp(
         static_cast<int>(GetPrivateProfileIntW(L"notch", L"hover_delay_ms", 280, path.c_str())),
@@ -229,6 +308,7 @@ AppConfig Config::Load() {
         static_cast<int>(GetPrivateProfileIntW(L"notch", L"collapse_delay_ms", 450, path.c_str())),
         100, 3000);
 
+    cfg.showIdleClock = GetPrivateProfileIntW(L"behavior", L"show_idle_clock", 1, path.c_str()) != 0;
     cfg.hideInFullscreen = GetPrivateProfileIntW(L"behavior", L"hide_in_fullscreen", 1, path.c_str()) != 0;
     cfg.enableNotifications = GetPrivateProfileIntW(L"behavior", L"enable_notifications", 1, path.c_str()) != 0;
     cfg.enableSystemHud = GetPrivateProfileIntW(L"behavior", L"enable_system_hud", 1, path.c_str()) != 0;
@@ -306,6 +386,7 @@ void Config::Save(const AppConfig& cfg) {
     const std::wstring collapseDelayStr = std::to_wstring(std::clamp(cfg.collapseDelayMs, 100, 3000));
     WritePrivateProfileStringW(L"notch", L"collapse_delay_ms", collapseDelayStr.c_str(), p);
 
+    WritePrivateProfileStringW(L"behavior", L"show_idle_clock", cfg.showIdleClock ? L"1" : L"0", p);
     WritePrivateProfileStringW(L"behavior", L"hide_in_fullscreen", cfg.hideInFullscreen ? L"1" : L"0", p);
     WritePrivateProfileStringW(L"behavior", L"enable_notifications", cfg.enableNotifications ? L"1" : L"0", p);
     WritePrivateProfileStringW(L"behavior", L"enable_system_hud", cfg.enableSystemHud ? L"1" : L"0", p);

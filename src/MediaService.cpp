@@ -1721,10 +1721,20 @@ void MediaService::WorkerLoop() {
     uint64_t currentCoverHash = 0;
     uint64_t stalePrevAlbumCoverHash = 0;
 
-    int64_t lastRawTlPosMs = -1;
-    int64_t lastValidPosMs = 0;
-    int64_t lastValidSampleQpc = 0;
-    bool wasPlayingForTl = false;
+    // SMTC timeline tracking. Several desktop players (NetEase Cloud Music native SMTC, older/unconfigured
+    // QQ Music, ...) publish title/artist/playback status but never (or only sporadically) call
+    // UpdateTimelineProperties: Position stays 0, EndTime stays 0 and LastUpdatedTime is stale/unset.
+    // Blindly trusting such a timeline yields garbage positions (Position + age-of-stale-timestamp) and
+    // no re-anchoring on pause/resume. We therefore keep an authoritative local playback clock and only
+    // let SMTC override it with FRESH, plausible samples.
+    constexpr int64_t kTlUnset = -0x7FFFFFFFFFFFFFFFLL;
+    int64_t tlLastLuTicks = kTlUnset;
+    int64_t tlLastRelMs = kTlUnset;
+    int64_t tlLastDurMs = kTlUnset;
+    bool tlPosEverNonZero = false;   // provider has reported a real (non-zero) position this session
+    bool tlBindPending = true;       // next timeline read is the first one after (re)binding a session
+    uint64_t tlTrackChangeTick = 0;  // GetTickCount64() at last detected track change
+    std::wstring smtcMetaReqKey;     // title/artist for which an online duration lookup was requested
     uint64_t snapVersion = 0;
     uint64_t coverVersion = 0;
 
@@ -1754,11 +1764,34 @@ void MediaService::WorkerLoop() {
         cachedPositionMs = 0;
         cachedSampleQpc = 0;
         stalePrevAlbumCoverHash = 0;
-        lastRawTlPosMs = -1;
-        lastValidPosMs = 0;
-        lastValidSampleQpc = 0;
-        wasPlayingForTl = false;
+        tlLastLuTicks = kTlUnset;
+        tlLastRelMs = kTlUnset;
+        tlLastDurMs = kTlUnset;
+        tlPosEverNonZero = false;
+        tlBindPending = true;
+        tlTrackChangeTick = GetTickCount64();
+        smtcMetaReqKey.clear();
         clearCover();
+    };
+
+    // Local playback clock: current estimated position from the last anchor
+    auto localPositionNow = [&]() -> int64_t {
+        int64_t pos = cachedPositionMs;
+        if (cachedIsPlaying && cachedSampleQpc > 0) {
+            const int64_t elapsedMs = ((QueryQpcNow() - cachedSampleQpc) * 1000) / QueryQpcFreq();
+            if (elapsedMs > 0) pos += elapsedMs;
+        }
+        if (cachedDurationMs > 0) pos = std::min(pos, cachedDurationMs);
+        return std::max<int64_t>(0, pos);
+    };
+
+    // Playing/paused transitions re-anchor the local clock so the position freezes while paused and
+    // resumes from the right spot, even when the player never pushes a timeline update.
+    auto setPlayingState = [&](bool playing) {
+        if (playing == cachedIsPlaying) return;
+        cachedPositionMs = localPositionNow();
+        cachedSampleQpc = QueryQpcNow();
+        cachedIsPlaying = playing;
     };
 
     std::vector<uint8_t> encodedBuf;
@@ -1792,12 +1825,13 @@ void MediaService::WorkerLoop() {
         uint64_t reqId = 0;
         std::wstring title;
         std::wstring artist;
+        bool wantCover = true;
         bool hasResult = false;
         FallbackTrackMeta result;
         std::thread worker;
     } metaSlot;
 
-    auto requestFallbackMeta = [&](const std::wstring& title, const std::wstring& artist) {
+    auto requestFallbackMeta = [&](const std::wstring& title, const std::wstring& artist, bool wantCover) {
         const uint64_t nextId = ++fallbackMetaReqSeq;
         if (!metaSlot.worker.joinable()) {
             metaSlot.worker = std::thread([this, &metaSlot]() {
@@ -1808,6 +1842,7 @@ void MediaService::WorkerLoop() {
                 while (true) {
                     uint64_t myId = 0;
                     std::wstring t, a;
+                    bool withCover = true;
                     {
                         std::unique_lock<std::mutex> lk(metaSlot.mtx);
                         metaSlot.cv.wait(lk, [&]() { return metaSlot.stop || metaSlot.hasReq; });
@@ -1815,11 +1850,12 @@ void MediaService::WorkerLoop() {
                         myId = metaSlot.reqId;
                         t = metaSlot.title;
                         a = metaSlot.artist;
+                        withCover = metaSlot.wantCover;
                         metaSlot.hasReq = false;
                     }
                     FallbackTrackMeta res{};
                     res.reqId = myId;
-                    const std::wstring cacheKey = ToLower(t + L"\n" + a);
+                    const std::wstring cacheKey = ToLower(t + L"\n" + a) + (withCover ? L"\n1" : L"\n0");
                     bool cacheHit = false;
                     for (auto it = metaCache.begin(); it != metaCache.end(); ++it) {
                         if (it->first == cacheKey) {
@@ -1833,7 +1869,7 @@ void MediaService::WorkerLoop() {
                         }
                     }
                     if (!cacheHit) {
-                        FetchFallbackTrackMetadata(t, a, wicLocal.Get(), res);
+                        FetchFallbackTrackMetadata(t, a, withCover ? wicLocal.Get() : nullptr, res);
                         if (res.durationMs > 0 || res.coverPixels != nullptr) {
                             if (metaCache.size() >= 8) {
                                 metaCache.pop_front();
@@ -1865,6 +1901,7 @@ void MediaService::WorkerLoop() {
             metaSlot.reqId = nextId;
             metaSlot.title = title;
             metaSlot.artist = artist;
+            metaSlot.wantCover = wantCover;
             metaSlot.hasReq = true;
             metaSlot.hasResult = false;
         }
@@ -2256,12 +2293,12 @@ void MediaService::WorkerLoop() {
                     if (!pb) return;
                     const auto status = pb.PlaybackStatus();
                     if (status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
-                        cachedIsPlaying = true;
+                        setPlayingState(true);
                         gsmtcHasPlayingAllowed = true;
                     } else if (status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Changing) {
                         // Ignore transient buffering/track-switch status so icon never flickers
                     } else {
-                        cachedIsPlaying = false;
+                        setPlayingState(false);
                         gsmtcHasPlayingAllowed = false;
                     }
                     if (auto ctrls = pb.Controls()) {
@@ -2342,7 +2379,7 @@ void MediaService::WorkerLoop() {
                 cachedTitle = ncmProbe.title;
                 cachedArtist = ncmProbe.artist;
                 lastOwnedAllowedKey = L"cloudmusic";
-                requestFallbackMeta(cachedTitle, cachedArtist);
+                requestFallbackMeta(cachedTitle, cachedArtist, true);
                 fallbackPublish = true;
                 Log::Info(L"MediaService: NetEase non-SMTC fallback active ('%s' - '%s')",
                           cachedTitle.c_str(), cachedArtist.c_str());
@@ -2358,7 +2395,7 @@ void MediaService::WorkerLoop() {
                     if (ncmAudioPlaying) {
                         cachedIsPlaying = true;
                     }
-                    requestFallbackMeta(cachedTitle, cachedArtist);
+                    requestFallbackMeta(cachedTitle, cachedArtist, true);
                     fallbackPublish = true;
                 }
                 if (nowMs >= fallbackPlayGuardUntilMs && ncmAudioPlaying != cachedIsPlaying) {
@@ -2384,7 +2421,8 @@ void MediaService::WorkerLoop() {
         }
 
         // Apply completed async cover/duration metadata for non-SMTC fallback
-        if (doFallbackMeta && fallbackActive) {
+        // (or online duration lookup for SMTC players that do not publish a timeline)
+        if (doFallbackMeta && (fallbackActive || currentSession)) {
             FallbackTrackMeta doneMeta{};
             bool gotMeta = false;
             {
@@ -2395,7 +2433,13 @@ void MediaService::WorkerLoop() {
                     gotMeta = true;
                 }
             }
-            if (gotMeta) {
+            if (gotMeta && !fallbackActive) {
+                if (cachedDurationMs <= 0 && doneMeta.durationMs > 0) {
+                    cachedDurationMs = doneMeta.durationMs;
+                    if (cachedPositionMs > cachedDurationMs) cachedPositionMs = cachedDurationMs;
+                    fallbackPublish = true;
+                }
+            } else if (gotMeta) {
                 if (!doneMeta.album.empty()) cachedAlbum = std::move(doneMeta.album);
                 if (doneMeta.durationMs > 0) cachedDurationMs = doneMeta.durationMs;
                 if (doneMeta.coverPixels) {
@@ -2495,12 +2539,12 @@ void MediaService::WorkerLoop() {
                         if (pb) {
                             const auto status = pb.PlaybackStatus();
                             if (status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
-                                cachedIsPlaying = true;
+                                setPlayingState(true);
                                 gsmtcHasPlayingAllowed = true;
                             } else if (status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Changing) {
                                 // Ignore transient buffering/track-switch status so icon never flickers
                             } else {
-                                cachedIsPlaying = false;
+                                setPlayingState(false);
                                 gsmtcHasPlayingAllowed = false;
                             }
                             if (auto ctrls = pb.Controls()) {
@@ -2551,6 +2595,15 @@ void MediaService::WorkerLoop() {
                                     cachedArtist = newArtist;
                                     cachedAlbum = newAlbum;
                                     doTimeline = true;
+                                    // New track: forget previous timeline sample so the next read is re-evaluated,
+                                    // drop the previous track's duration and invalidate in-flight duration lookups.
+                                    tlTrackChangeTick = GetTickCount64();
+                                    tlLastLuTicks = kTlUnset;
+                                    tlLastRelMs = kTlUnset;
+                                    tlLastDurMs = kTlUnset;
+                                    cachedDurationMs = 0;
+                                    smtcMetaReqKey.clear();
+                                    ++fallbackMetaReqSeq;
                                 } else if (newAlbum != cachedAlbum) {
                                     cachedAlbum = newAlbum;
                                 }
@@ -2599,39 +2652,94 @@ void MediaService::WorkerLoop() {
                     if (doTimeline) {
                         auto tl = currentSession.GetTimelineProperties();
                         if (tl) {
-                            auto endMs = std::chrono::duration_cast<std::chrono::milliseconds>(tl.EndTime()).count();
-                            auto rawPosMs = std::chrono::duration_cast<std::chrono::milliseconds>(tl.Position()).count();
-                            cachedDurationMs = std::max<int64_t>(0, endMs);
+                            using std::chrono::duration_cast;
+                            using std::chrono::milliseconds;
+                            constexpr int64_t kDayMs = 24LL * 3600 * 1000;
+                            const int64_t startMs = duration_cast<milliseconds>(tl.StartTime()).count();
+                            const int64_t endMs = duration_cast<milliseconds>(tl.EndTime()).count();
+                            const int64_t maxSeekMs = duration_cast<milliseconds>(tl.MaxSeekTime()).count();
+                            const int64_t rawPosMs = duration_cast<milliseconds>(tl.Position()).count();
+                            const auto lastUpdated = tl.LastUpdatedTime();
+                            const int64_t luTicks = static_cast<int64_t>(lastUpdated.time_since_epoch().count());
+                            const int64_t luAgeMs = duration_cast<milliseconds>(winrt::clock::now() - lastUpdated).count();
+                            // Unset LastUpdatedTime is 1601-01-01 (ticks 0) -> invalid; allow tiny clock skew
+                            const bool luValid = (luTicks > 0 && luAgeMs > -2000 && luAgeMs < 6LL * 3600 * 1000);
 
-                            bool hasValidTimestamp = false;
-                            int64_t posMs = rawPosMs;
-                            if (cachedIsPlaying) {
-                                auto lastUpdated = tl.LastUpdatedTime();
-                                auto now = winrt::clock::now();
-                                auto deltaMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastUpdated).count();
-                                if (deltaMs >= 0 && deltaMs < 3600000) {
-                                    posMs += deltaMs;
-                                    hasValidTimestamp = true;
+                            const int64_t startBase = std::max<int64_t>(0, startMs);
+                            int64_t tlDur = 0;
+                            if (endMs > startBase) {
+                                tlDur = endMs - startBase;
+                            } else if (maxSeekMs > startBase + 1000) {
+                                tlDur = maxSeekMs - startBase;
+                            }
+                            if (tlDur < 1000 || tlDur > kDayMs) tlDur = 0;
+                            const int64_t tlRel = std::max<int64_t>(0, rawPosMs - ((rawPosMs >= startBase) ? startBase : 0));
+
+                            const bool degenerate = (tlRel <= 0 && tlDur <= 0);
+                            const bool sane = (tlRel < kDayMs) && !(tlDur > 0 && tlRel > tlDur + 2000);
+                            const bool fresh = (luTicks != tlLastLuTicks || tlRel != tlLastRelMs || tlDur != tlLastDurMs);
+                            tlLastLuTicks = luTicks;
+                            tlLastRelMs = tlRel;
+                            tlLastDurMs = tlDur;
+
+                            const bool bindMode = tlBindPending;
+                            tlBindPending = false;
+                            const bool newTrack = trackChanged && !bindMode;
+                            // On a track switch only trust a timeline the player refreshed around the switch;
+                            // otherwise it still describes the previous track.
+                            const bool recentForTrack = luValid && luAgeMs <= 3000;
+                            const bool trustSample = fresh && sane && (bindMode || !newTrack || recentForTrack);
+                            const int64_t localNow = localPositionNow();
+                            const uint64_t nowTick = GetTickCount64();
+
+                            if (trustSample && tlDur > 0) {
+                                cachedDurationMs = tlDur;
+                            }
+
+                            bool acceptPos = false;
+                            if (trustSample && !degenerate) {
+                                if (bindMode || newTrack || tlRel > 0 || tlPosEverNonZero) {
+                                    acceptPos = true;
+                                } else {
+                                    // Provider has only ever reported Position=0 (duration-only timeline):
+                                    // treat 0 as real only near a track start or a loop restart.
+                                    acceptPos = (localNow < 3000) ||
+                                                (nowTick - tlTrackChangeTick < 5000) ||
+                                                (cachedDurationMs > 0 && localNow >= cachedDurationMs - 3000);
                                 }
                             }
-                            if (cachedDurationMs > 0) {
-                                posMs = std::clamp<int64_t>(posMs, 0, cachedDurationMs);
-                            }
-                            posMs = std::max<int64_t>(0, posMs);
 
-                            if (!hasValidTimestamp && !trackChanged && wasPlayingForTl && cachedIsPlaying &&
-                                rawPosMs == lastRawTlPosMs && lastValidSampleQpc > 0) {
-                                cachedPositionMs = lastValidPosMs;
-                                cachedSampleQpc = lastValidSampleQpc;
-                            } else {
-                                cachedPositionMs = posMs;
+                            if (acceptPos) {
+                                int64_t posMs = tlRel;
+                                if (cachedIsPlaying && luValid && luAgeMs > 0) {
+                                    posMs += luAgeMs;
+                                }
+                                if (cachedDurationMs > 0) {
+                                    posMs = std::min(posMs, cachedDurationMs);
+                                }
+                                cachedPositionMs = std::max<int64_t>(0, posMs);
                                 cachedSampleQpc = QueryQpcNow();
-                                lastRawTlPosMs = rawPosMs;
-                                lastValidPosMs = cachedPositionMs;
-                                lastValidSampleQpc = cachedSampleQpc;
+                                if (tlRel > 0) tlPosEverNonZero = true;
+                            } else {
+                                if (newTrack) {
+                                    // Track switched without a usable timeline: restart the local clock at 0
+                                    cachedPositionMs = 0;
+                                    cachedSampleQpc = QueryQpcNow();
+                                } else if (cachedSampleQpc == 0) {
+                                    cachedSampleQpc = QueryQpcNow();
+                                }
                             }
-                            wasPlayingForTl = cachedIsPlaying;
                             publish = true;
+                        }
+                    }
+
+                    // Player did not publish a duration: look it up online (duration only, no cover download)
+                    // so the progress bar works and lyrics matching gets a duration hint.
+                    if (cachedDurationMs <= 0 && !cachedTitle.empty()) {
+                        const std::wstring metaKey = cachedTitle + L"\n" + cachedArtist;
+                        if (metaKey != smtcMetaReqKey) {
+                            smtcMetaReqKey = metaKey;
+                            requestFallbackMeta(cachedTitle, cachedArtist, false);
                         }
                     }
                 } catch (const winrt::hresult_error& e) {

@@ -289,7 +289,7 @@ private:
 } // namespace
 
 std::wstring ReminderService::StorageFilePath() {
-    return Config::ConfigDirectory() + L"\\reminders.json";
+    return Config::DataDirectory() + L"\\reminders.json";
 }
 
 void ReminderService::Load() {
